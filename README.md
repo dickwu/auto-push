@@ -15,6 +15,8 @@ CLI tool that automates the git workflow: pull, stage, generate commit messages 
 brew install dickwu/tap/auto-push
 ```
 
+Release binaries for macOS are Developer ID signed and Apple-notarized.
+
 ### Linux / macOS (script)
 
 ```bash
@@ -365,7 +367,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-This builds binaries for macOS (x86_64, aarch64) and Linux (x86_64, aarch64) and creates a GitHub release.
+This builds binaries for macOS (x86_64, aarch64) and Linux (x86_64, aarch64) and creates a GitHub release. macOS binaries are Developer ID signed with the hardened runtime and notarized before they are packaged.
 
 ## License
 

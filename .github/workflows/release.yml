@@ -46,6 +46,186 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Sign and notarize macOS binaries
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          # Sign with "Developer ID Application: PEILIN WU (576B5B7T4U)" and notarize.
+          # The certificate is imported into a temporary keychain under RUNNER_TEMP.
+          # codesign on GitHub's hosted macOS runner cannot find the identity via
+          # --keychain alone, so the temporary keychain is prepended to the user
+          # keychain search list. The original search list and default keychain
+          # are restored on exit; the runner keychain is never left modified.
+          expected_identity="Developer ID Application: PEILIN WU (576B5B7T4U)"
+          expected_team="576B5B7T4U"
+          forbidden_team="435G8DAVFP"
+
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_P8; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::Secret $v is not set; refusing to ship an unsigned or un-notarized macOS build."
+              exit 1
+            fi
+          done
+
+          if [ "$APPLE_TEAM_ID" = "$forbidden_team" ] || printf '%s' "$APPLE_SIGNING_IDENTITY" | grep -qF "$forbidden_team"; then
+            echo "::error::Refusing to sign with team $forbidden_team."
+            exit 1
+          fi
+          if [ "$APPLE_SIGNING_IDENTITY" != "$expected_identity" ] || [ "$APPLE_TEAM_ID" != "$expected_team" ]; then
+            echo "::error::APPLE_SIGNING_IDENTITY / APPLE_TEAM_ID are not the PEILIN WU team ($expected_team)."
+            exit 1
+          fi
+
+          dir="$RUNNER_TEMP/auto-push-devid-signing"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          chmod 700 "$dir"
+          KEYCHAIN_PATH="$dir/apple-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="$dir/apple-signing.p12"
+          KEY_PATH="$dir/AuthKey_${APPLE_API_KEY}.p8"
+          NOTARIZE_DIR="$dir/notarize"
+          NOTARIZE_ZIP="$dir/notarize.zip"
+          NOTARY_JSON="$dir/notarization.json"
+          BIN="target/${TARGET}/release/auto-push"
+
+          # Save the current user keychain search list and default keychain
+          # (bash 3.2 compatible; no mapfile).
+          ORIG_KEYCHAINS=()
+          while IFS= read -r line; do
+            kc=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+            [ -n "$kc" ] && ORIG_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user)
+
+          ORIG_DEFAULT_KEYCHAIN=""
+          default_line="$(security default-keychain -d user 2>/dev/null || true)"
+          if [ -n "$default_line" ]; then
+            ORIG_DEFAULT_KEYCHAIN=$(printf '%s' "$default_line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+          fi
+
+          cleanup() {
+            if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" || true
+            fi
+            if [ -n "$ORIG_DEFAULT_KEYCHAIN" ]; then
+              security default-keychain -d user -s "$ORIG_DEFAULT_KEYCHAIN" || true
+            fi
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+            rm -rf "$dir"
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$APPLE_CERTIFICATE" | tr -d '\r\n' | openssl base64 -d -A > "$P12_PATH"
+          chmod 600 "$P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          # No auto-lock while the job runs.
+          security set-keychain-settings "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign >/dev/null
+          rm -f "$P12_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+          # Prepend the temporary keychain so codesign can locate the signing identity.
+          if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${ORIG_KEYCHAINS[@]}"
+          else
+            security list-keychains -d user -s "$KEYCHAIN_PATH"
+          fi
+
+          found="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          echo "$found"
+          if ! printf '%s\n' "$found" | grep -qF "$APPLE_SIGNING_IDENTITY"; then
+            echo "::error::The imported certificate is not $APPLE_SIGNING_IDENTITY."
+            exit 1
+          fi
+          if printf '%s\n' "$found" | grep -qF "$forbidden_team"; then
+            echo "::error::The imported certificate belongs to team $forbidden_team."
+            exit 1
+          fi
+          if ! printf '%s\n' "$found" | grep -qF "$expected_team"; then
+            echo "::error::The imported certificate is not team $expected_team."
+            exit 1
+          fi
+
+          codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+          info="$(codesign -dv --verbose=2 "$BIN" 2>&1)"
+          echo "$info" | grep -E 'Authority|TeamIdentifier|Timestamp|flags' || true
+          if ! grep -qx "TeamIdentifier=$APPLE_TEAM_ID" <<< "$info"; then
+            echo "::error::$BIN is not signed by team $APPLE_TEAM_ID"
+            exit 1
+          fi
+          if grep -q "TeamIdentifier=$forbidden_team" <<< "$info"; then
+            echo "::error::$BIN is signed by forbidden team $forbidden_team"
+            exit 1
+          fi
+          if ! grep -q '^Authority=Developer ID Application:' <<< "$info"; then
+            echo "::error::$BIN is not signed with a Developer ID Application certificate"
+            exit 1
+          fi
+          if ! grep -q 'flags=.*runtime' <<< "$info"; then
+            echo "::error::$BIN is not signed with the hardened runtime"
+            exit 1
+          fi
+
+          mkdir -p "$NOTARIZE_DIR"
+          cp "$BIN" "$NOTARIZE_DIR/auto-push"
+          # APPLE_API_KEY_P8 is the raw .p8 PEM, not base64.
+          ( umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_PATH" )
+          chmod 600 "$KEY_PATH"
+          ditto -c -k --keepParent "$NOTARIZE_DIR" "$NOTARIZE_ZIP"
+          auth=(--key "$KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+          rc=0
+          xcrun notarytool submit "$NOTARIZE_ZIP" "${auth[@]}" --wait --timeout 30m --output-format json > "$NOTARY_JSON" || rc=$?
+          cat "$NOTARY_JSON"
+          status="$(plutil -extract status raw -o - "$NOTARY_JSON" 2>/dev/null || true)"
+          if [ "$rc" -ne 0 ] || [ "$status" != "Accepted" ]; then
+            id="$(plutil -extract id raw -o - "$NOTARY_JSON" 2>/dev/null || true)"
+            if [ -n "$id" ]; then
+              xcrun notarytool log "$id" "${auth[@]}" || true
+            fi
+            echo "::error::notarization failed (exit $rc, status ${status:-unknown})"
+            exit 1
+          fi
+          echo "notarized: $status"
+
+          codesign --verify --strict --verbose=2 "$BIN"
+
+          # Bare Mach-O CLIs are not .app bundles: `spctl --assess --type execute`
+          # always reports "does not seem to be an app". Assess the primary
+          # signature instead; that is the Gatekeeper check that reads the
+          # notarization ticket. Retry briefly while the ticket propagates.
+          echo "spctl --type execute (informational for a bare CLI):"
+          spctl --assess --type execute --verbose=4 "$BIN" || true
+
+          assessment=""
+          accepted=0
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            assessment="$(spctl -a -t open --context context:primary-signature -vv "$BIN" 2>&1 || true)"
+            echo "$assessment"
+            if printf '%s\n' "$assessment" | grep -q 'accepted' && printf '%s\n' "$assessment" | grep -q 'Notarized Developer ID'; then
+              accepted=1
+              break
+            fi
+            sleep 15
+          done
+          if [ "$accepted" -ne 1 ]; then
+            echo "::error::spctl did not accept $BIN as Notarized Developer ID"
+            exit 1
+          fi
+
       - name: Package
         shell: bash
         run: |
