@@ -282,6 +282,10 @@ fn diagnostics_in_an_unborn_repository_need_neither_remote_nor_message_values() 
 fn explicit_unsafe_git_flags_are_refused_before_mutation() {
     for command in [
         "git push --force origin main",
+        "git push --mirror origin",
+        "git push --force-with-lease",
+        "git commit -n -m release",
+        "git commit --amend -m release",
         "git push origin +HEAD:main",
         "git commit --no-verify -m release",
         "git -c core.hooksPath=/dev/null push",

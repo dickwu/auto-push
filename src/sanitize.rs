@@ -75,12 +75,27 @@ pub fn clean_text(text: &str) -> String {
 pub fn redact(text: &str) -> String {
     use std::sync::LazyLock;
     static SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/]+@|((?:token|password|passwd|api[_-]?key|secret|authorization)[=:]\s*(?:bearer\s+)?|bearer\s+)[^\s&]+")
-            .expect("static credential pattern")
+        regex::Regex::new(concat!(
+            r"(?i)([a-z][a-z0-9+.-]*://)[^\s/]+@|",
+            r#"((?:token|password|passwd|api[_-]?key|secret|authorization)["']?[ \t]*[=:][ \t]*"#,
+            r"(?:(?:bearer|basic)[ \t]+)?|bearer[ \t]+)",
+            r#"(?:"[^"\n]*"|'[^'\n]*'|[^\s&]+)"#,
+        ))
+        .expect("static credential pattern")
     });
     SECRETS
         .replace_all(&clean_text(text), "$1$2[redacted]")
         .into_owned()
+}
+
+/// Preserve multiline test, hook and Git diagnostics, including tools that
+/// put the failure on stdout. Provider output must never reach this helper.
+pub fn print_failure(output: &std::process::Output) {
+    for bytes in [&output.stdout, &output.stderr] {
+        if !bytes.is_empty() {
+            eprintln!("{}", redact(&String::from_utf8_lossy(bytes)).trim_end());
+        }
+    }
 }
 
 /// Keep only the first diagnostic line. Never include a prompt, patch hunk
@@ -109,6 +124,23 @@ mod tests {
             !text.contains("private") && !text.contains("secret") && !text.contains("staged data")
         );
         assert!(diagnostic(b"diff --git a/foo b/foo").is_empty());
+    }
+
+    #[test]
+    fn redacts_quoted_secrets_and_authorization_headers_in_multiline_output() {
+        let text = redact(
+            r#"tests failed
+Authorization: Basic PRIVATE
+{"api_key": "PRIVATE VALUE"}
+token='PRIVATE VALUE'
+more details"#,
+        );
+        assert!(
+            !text.contains("PRIVATE") && !text.contains("VALUE"),
+            "{text}"
+        );
+        assert!(text.starts_with("tests failed") && text.ends_with("more details"));
+        assert_eq!(text.matches("[redacted]").count(), 3);
     }
 
     #[test]

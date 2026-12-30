@@ -4,6 +4,7 @@ use crate::config::{
 use crate::context::CliFlags;
 use crate::git::{self, Upstream};
 use crate::paths::{self, Selection};
+use crate::push_step::{self, Kind};
 use crate::report::{Recovery, Report};
 use crate::worktree::Stash;
 use crate::{generate, process, push, sanitize, template, vars};
@@ -73,7 +74,7 @@ fn prompt_confirm(question: &str) -> Result<bool> {
 }
 
 pub fn generation(step: &PipelineCommand) -> bool {
-    step.name == "generate" || step.capture.as_deref() == Some("commit_message")
+    step.capture.as_deref() == Some("commit_message")
 }
 
 pub fn commit_step(step: &PipelineCommand) -> bool {
@@ -110,17 +111,34 @@ fn check_git_args(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_run(config: &AppConfig, skip: &[String], require_changes: bool) -> Result<()> {
+pub fn validate_run(
+    config: &AppConfig,
+    flags: &CliFlags,
+    planned: &[push_step::Plan<'_>],
+) -> Result<bool> {
     let mut commits = false;
     let mut pushes = false;
-    for step in config
-        .pipeline
+    for plan in planned
         .iter()
-        .flatten()
-        .filter(|step| !skip.contains(&step.name))
+        .filter(|plan| !flags.skip.contains(&plan.step.name))
     {
-        commits |= commit_step(step);
-        pushes |= push_step(step);
+        let step = plan.step;
+        let kind = plan.kind;
+        // Arbitrary wrappers can create commits too. Check the actual HEAD
+        // change before the push and again at the end of the run.
+        commits |= commit_step(step)
+            || step.builtin.is_none()
+                && kind == Kind::None
+                && !generation(step)
+                && !paths::standard_stage(step)
+                && !standard_pull(step);
+        pushes |= kind.upstream();
+        if config.expected_base.is_some() && integrates_incoming(plan) {
+            bail!(
+                "--expected-base cannot safely run a custom git pull in '{}'; use a separate plain git pull step",
+                step.name
+            );
+        }
         if step.command.as_deref() == Some("git") {
             let args = step
                 .args
@@ -143,52 +161,40 @@ pub fn validate_run(config: &AppConfig, skip: &[String], require_changes: bool) 
             }
         }
     }
-    if require_changes && !commits {
+    if flags.require_changes && !commits {
         bail!("--require-changes needs an active commit step");
     }
     if config.verify_pushed && !pushes {
-        bail!("--verify-pushed needs an active push step");
+        bail!("--verify-pushed needs an active upstream push step");
     }
-    Ok(())
+    Ok(pushes)
 }
 
-pub fn push_step(step: &PipelineCommand) -> bool {
-    step.name == "push" || step.builtin == Some(Builtin::Push) || paths::git_step(step, "push")
-}
-
-pub fn builtin_push(step: &PipelineCommand, config: &AppConfig) -> bool {
-    if step.builtin == Some(Builtin::Push) {
+fn integrates_incoming(plan: &push_step::Plan<'_>) -> bool {
+    let step = plan.step;
+    if plan.kind != Kind::Auxiliary && paths::git_step(step, "pull") && !standard_pull(step) {
         return true;
     }
-    if !push_step(step) {
+    if plan.kind == Kind::Builtin {
         return false;
     }
-    if config.push_policy.is_some() || config.expected_base.is_some() {
-        return true;
-    }
-    let legacy = step.command.as_deref() == Some("git")
-        && step.args.as_ref().is_some_and(|args| {
-            args == &["push"]
-                || args == &["push", "origin", "{{ branch }}"]
-                || args == &["push", "{{ upstream_remote }}", "{{ push_refspec }}"]
-        })
-        || matches!(
-            step.run.as_deref(),
-            Some(
-                "git push"
-                    | "git push origin {{ branch }}"
-                    | "git push {{ remote }} {{ branch }}"
-                    | "git push {{ upstream_remote }} {{ push_refspec }}"
-            )
-        );
-    legacy
-        && matches!(
-            step.on_error.as_deref(),
-            None | Some(
-                "sleep 2 && git push origin {{ branch }}"
-                    | "sleep 2 && git pull {{ upstream_remote }} {{ upstream_branch }} && git push {{ upstream_remote }} {{ push_refspec }}"
-            )
-        )
+    step.on_error
+        .iter()
+        .flat_map(|handler| template::shell_commands(handler))
+        .any(|words| matches!(words.as_slice(), [cmd, verb, ..] if cmd == "git" && verb == "pull"))
+}
+
+const RESTRICTED_PULL: &str = "git pull --ff-only --no-rebase --no-autostash";
+
+fn standard_pull(step: &PipelineCommand) -> bool {
+    matches!(
+        step.run.as_deref().map(str::trim),
+        Some("git pull" | "git pull --ff-only")
+    ) || step.command.as_deref() == Some("git")
+        && step
+            .args
+            .as_ref()
+            .is_some_and(|args| args == &["pull"] || args == &["pull", "--ff-only"])
 }
 
 fn executable(step: &PipelineCommand) -> &str {
@@ -237,12 +243,10 @@ fn execute(
     let output = process::run(&mut command_for(step, vars), deadline, interactive)
         .map_err(|error| anyhow::anyhow!("{name}: {error}"))?;
     if !output.status.success() {
-        let diagnostic = if generating {
-            String::new()
-        } else {
-            sanitize::diagnostic(&output.stderr)
-        };
-        bail!("{name} failed ({}){diagnostic}", output.status);
+        if !generating {
+            sanitize::print_failure(&output);
+        }
+        bail!("{name} failed ({})", output.status);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -282,12 +286,13 @@ struct Progress {
 }
 
 impl Pipeline<'_> {
-    pub fn run(&mut self, commands: &[PipelineCommand]) -> Result<()> {
+    pub fn run(&mut self, commands: &[push_step::Plan<'_>]) -> Result<()> {
         let mut progress = Progress::default();
         println!("[pipeline] Running {} command(s)...", commands.len());
-        for (i, step) in commands.iter().enumerate() {
+        for (i, plan) in commands.iter().enumerate() {
+            let step = plan.step;
             let start = Instant::now();
-            let result = self.run_step(step, i + 1, commands.len(), &mut progress);
+            let result = self.run_step(plan, i + 1, commands.len(), &mut progress);
             match result {
                 Ok(status) => {
                     self.report.step(&step.name, status, start);
@@ -299,7 +304,7 @@ impl Pipeline<'_> {
                         "interrupted"
                     } else if generation(step) {
                         "generation_failed"
-                    } else if push_step(step) {
+                    } else if plan.kind != Kind::None {
                         "push_failed"
                     } else if step.builtin == Some(Builtin::Restore) {
                         "restore_failed"
@@ -327,6 +332,14 @@ impl Pipeline<'_> {
             if progress.no_changes {
                 self.report.status = "no_changes";
             }
+            if self.flags.require_changes && !self.report.commit_created {
+                self.report.fail("commit", "no_commit");
+                bail!("no commit was created");
+            }
+            if self.config.verify_pushed && self.report.remote_contains != Some(true) {
+                self.report.fail("push", "verification_failed");
+                bail!("no verified push was recorded");
+            }
             println!("[pipeline] All commands passed");
         }
         Ok(())
@@ -334,16 +347,19 @@ impl Pipeline<'_> {
 
     fn run_step(
         &mut self,
-        step: &PipelineCommand,
+        plan: &push_step::Plan<'_>,
         index: usize,
         count: usize,
         progress: &mut Progress,
     ) -> Result<&'static str> {
         process::check_interrupt()?;
-        let committing = commit_step(step);
+        let step = plan.step;
+        let kind = plan.kind;
+        let committing = commit_step(step) && kind != Kind::Auxiliary;
+        let standard_commit = paths::standard_commit(step);
         let staging = step.name == "stage" || paths::git_step(step, "add");
         let generating = generation(step);
-        let pushing = push_step(step);
+        let pushing = kind != Kind::None;
         let pulling = step.name == "pull" || paths::git_step(step, "pull");
         let desc = config::auto_description(step);
         println!("[pipeline] [{index}/{count}] {desc}");
@@ -377,14 +393,18 @@ impl Pipeline<'_> {
             || generating
                 && (self.vars.contains_key("commit_message")
                     || self.config.generate.message_template.is_some())
-            || progress.no_changes && (generating || committing)
+            || progress.no_changes && (generating || standard_commit)
         {
             return Ok("skipped");
         }
         if self.flags.dry_run {
             let display = if generating {
                 format!("{} (generation arguments hidden)", executable(step))
-            } else if pushing && builtin_push(step, self.config) {
+            } else if standard_pull(step) && self.config.expected_base.is_some() {
+                "check the expected base without pulling".into()
+            } else if standard_pull(step) && self.selection.restricted() {
+                RESTRICTED_PULL.into()
+            } else if kind == Kind::Builtin {
                 format!(
                     "git push {} HEAD:{}",
                     self.target.remote, self.target.branch
@@ -415,7 +435,10 @@ impl Pipeline<'_> {
         }
         if generating || committing {
             self.selection.guard()?;
-            if self.config.allow_no_changes && !self.selection.has_staged()? {
+            if self.config.allow_no_changes
+                && (generating || standard_commit)
+                && !self.selection.has_staged()?
+            {
                 progress.no_changes = true;
                 return Ok("skipped");
             }
@@ -435,24 +458,35 @@ impl Pipeline<'_> {
         let mut captured = String::new();
         let mut status = "success";
         match step.builtin {
-            Some(Builtin::Stash) => {
+            Some(stash @ (Builtin::Stash | Builtin::StashUntracked)) => {
                 // Keep unrelated index/worktree state in place. Git's
                 // fast-forward checkout will refuse an overlapping update.
                 if !self.selection.restricted() {
-                    progress.stash.save()?;
+                    progress.stash.save(stash == Builtin::StashUntracked)?;
                 }
             }
             Some(Builtin::Restore) => progress.stash.restore()?,
-            _ if pushing => {
-                self.push(step, progress)?;
+            _ if kind.upstream() => {
+                (captured, status) = self.push(step, kind, progress)?;
             }
-            _ if pulling && step.run.as_deref() == Some("git pull") => {
-                // A release has already fetched and checked this exact base.
-                // Never do a second, unguarded fetch-and-integrate.
-                if self.report.expected_base.is_none() {
+            _ if standard_pull(step) => {
+                // Expected-base has already fetched and checked the release.
+                // An unborn branch has no previous checkout to integrate.
+                let before = git::head_if_exists()?;
+                if self.report.expected_base.is_some() || before.is_none() {
+                    return Ok("skipped");
+                }
+                if self.selection.restricted() {
                     let mut pull = step.clone();
-                    pull.run = Some("git pull --ff-only --no-rebase --no-autostash".into());
-                    (captured, status) = self.run_command(&pull)?;
+                    pull.command = None;
+                    pull.args = None;
+                    pull.run = Some(RESTRICTED_PULL.into());
+                    (captured, status) = self.run_command(&pull, kind)?;
+                } else {
+                    (captured, status) = self.run_command(step, kind)?;
+                }
+                if self.report.commit_sha.is_some() {
+                    self.observe_head(before, progress, false)?;
                 }
             }
             _ if staging && paths::standard_stage(step) => {
@@ -461,31 +495,19 @@ impl Pipeline<'_> {
                     progress.no_changes = true;
                 }
             }
-            _ if committing => {
-                let parent = git::head()?;
-                if paths::standard_commit(step) {
-                    let message = self
-                        .vars
-                        .get("commit_message")
-                        .context("no commit message; use -m or enable generation")?;
-                    self.selection.commit(message)?;
-                } else {
-                    (captured, status) = self.run_command(step)?;
-                }
-                if git::head()? == parent {
+            _ if standard_commit => {
+                let parent = git::head_if_exists()?;
+                let message = self
+                    .vars
+                    .get("commit_message")
+                    .context("no commit message; use -m or enable generation")?;
+                self.selection.commit(message)?;
+                if !self.observe_head(parent, progress, true)? {
                     bail!("commit step did not create a commit");
                 }
-                self.report.record_head(true)?;
-                progress.commits.push(push::RunCommit {
-                    parent,
-                    sha: self
-                        .report
-                        .commit_sha
-                        .clone()
-                        .context("missing new commit")?,
-                });
             }
-            _ => (captured, status) = self.run_command(step)?,
+            _ if generating => (captured, status) = self.run_command(step, kind)?,
+            _ => (captured, status) = self.run_custom(step, progress, kind)?,
         }
         if let Some(name) = &step.capture {
             self.vars.insert(name.clone(), captured.clone());
@@ -501,10 +523,87 @@ impl Pipeline<'_> {
                 None,
                 false,
             )?;
+            if !output.status.success() && !generating {
+                sanitize::print_failure(&output);
+                eprintln!(
+                    "[pipeline] Warning: capture '{}' failed ({})",
+                    entry.name, output.status
+                );
+            }
             let value = sanitize::clean_text(&String::from_utf8_lossy(&output.stdout));
             self.vars.insert(entry.name.clone(), value.trim().into());
         }
         Ok(status)
+    }
+
+    /// A wrapper (for example npm version) may commit without a visible
+    /// git command. A sibling commit or an optional commit may leave our
+    /// HEAD alone. Never use a pull as evidence for --require-changes.
+    fn observe_head(
+        &mut self,
+        parent: Option<String>,
+        progress: &mut Progress,
+        created: bool,
+    ) -> Result<bool> {
+        let head = git::head_if_exists()?;
+        if head == parent {
+            return Ok(false);
+        }
+        let sha = head.context("HEAD disappeared during the step")?;
+        self.report.record_sha(sha.clone(), created)?;
+        if created {
+            progress.no_changes = false;
+            if let Some(parent) = parent {
+                progress.commits.push(push::RunCommit { parent, sha });
+            }
+        } else {
+            progress.commits.clear();
+        }
+        self.refresh_commit_captures()?;
+        Ok(true)
+    }
+
+    // Refresh the standard captures without re-executing user scripts or
+    // overwriting an unrelated user variable with the same name.
+    fn refresh_commit_captures(&mut self) -> Result<()> {
+        for entry in self
+            .config
+            .pipeline
+            .iter()
+            .flatten()
+            .flat_map(|step| step.capture_after.iter().flatten())
+        {
+            let Some(value) = self.vars.get_mut(&entry.name) else {
+                continue;
+            };
+            match (entry.name.as_str(), entry.run.trim()) {
+                ("commit_hash", "git rev-parse --short HEAD") => {
+                    *value = git::run_git(&["rev-parse", "--short", "HEAD"])?;
+                }
+                ("commit_summary", "git log -1 --format=%s") => {
+                    *value = git::run_git(&["log", "-1", "--format=%s"])?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn run_custom(
+        &mut self,
+        step: &PipelineCommand,
+        progress: &mut Progress,
+        kind: Kind,
+    ) -> Result<(String, &'static str)> {
+        let before = git::head_if_exists()?;
+        let result = self.run_command(step, kind);
+        // Observe a commit even if the next command in the same shell failed.
+        // Keep the command's own error primary if HEAD is also unreadable.
+        let created = commit_step(step) || step.name != "pull" && !paths::git_step(step, "pull");
+        let observed = self.observe_head(before, progress, created);
+        let output = result?;
+        observed?;
+        Ok(output)
     }
 
     fn refresh_template(&mut self, text: &str) {
@@ -532,7 +631,11 @@ impl Pipeline<'_> {
         }
     }
 
-    fn run_command(&mut self, step: &PipelineCommand) -> Result<(String, &'static str)> {
+    fn run_command(
+        &mut self,
+        step: &PipelineCommand,
+        kind: Kind,
+    ) -> Result<(String, &'static str)> {
         match execute(step, self.vars, self.config) {
             Ok(value) => Ok((value, "success")),
             Err(error) => {
@@ -549,6 +652,7 @@ impl Pipeline<'_> {
                     return Ok((fallback, "fallback"));
                 }
                 if let Some(handler) = &step.on_error {
+                    eprintln!("[pipeline] {}", sanitize::redact(&error.to_string()));
                     self.lazy.invalidate();
                     self.refresh_template(handler);
                     println!("[pipeline] Running on_error for {}", step.name);
@@ -561,7 +665,17 @@ impl Pipeline<'_> {
                         },
                         false,
                     );
-                    if step.on_error_action == Some(OnErrorAction::Continue)
+                    if !generation(step)
+                        && let Ok(out) = &result
+                        && !out.status.success()
+                    {
+                        sanitize::print_failure(out);
+                        eprintln!("[pipeline] on_error failed ({})", out.status);
+                    }
+                    // A saved upstream retry can be accepted only if the
+                    // handler itself succeeded and custom_push proves delivery.
+                    let retry = step.on_error_action.is_none() && kind == Kind::Plain;
+                    if (retry || step.on_error_action == Some(OnErrorAction::Continue))
                         && let Ok(out) = result
                         && out.status.success()
                     {
@@ -579,21 +693,40 @@ impl Pipeline<'_> {
         }
     }
 
-    fn push(&mut self, step: &PipelineCommand, progress: &mut Progress) -> Result<()> {
-        if self.report.commit_sha.is_none() {
-            self.report.record_head(false)?;
+    fn push(
+        &mut self,
+        step: &PipelineCommand,
+        kind: Kind,
+        progress: &mut Progress,
+    ) -> Result<(String, &'static str)> {
+        if self.flags.require_changes && !self.report.commit_created && !commit_step(step) {
+            self.report.error_code = Some("no_commit");
+            bail!("no commit was created before push");
         }
-        let sha = self
-            .report
-            .commit_sha
-            .clone()
-            .context("missing commit SHA")?;
-        if git::head()? != sha {
+        let before = git::head_if_exists()?;
+        if self.report.commit_sha.is_some() && self.report.commit_sha != before {
             bail!("HEAD changed since commit");
         }
+        if let Some(sha) = &before
+            && self.report.commit_sha.is_none()
+        {
+            self.report.record_sha(sha.clone(), false)?;
+        }
+        let resumable = matches!(kind, Kind::Builtin | Kind::Plain);
+        if kind != Kind::Builtin
+            && !commit_step(step)
+            && let Some(base) = self.report.expected_base.clone()
+        {
+            push::check_base(self.target, &base, self.report)?;
+            if before.as_ref() != Some(&base) && self.report.based_on_expected_base != Some(true) {
+                bail!("refusing to push a commit not based on expected-base");
+            }
+        }
         self.report.push_status = "failed";
-        Recovery::save(self.recovery_path, self.target, self.report)?;
-        let result = if builtin_push(step, self.config) {
+        if resumable {
+            Recovery::save(self.recovery_path, self.target, self.report)?;
+        }
+        let result = if kind == Kind::Builtin {
             push::push(
                 self.target,
                 self.config.push_policy.unwrap_or(PushPolicy::Fail),
@@ -601,36 +734,67 @@ impl Pipeline<'_> {
                 self.config.verify_pushed,
                 self.report,
             )
+            .map(|()| (String::new(), "success"))
         } else {
-            match self.run_command(step) {
-                Ok((_, status)) if self.config.verify_pushed || status == "recovered" => {
-                    push::verify(self.target, &sha, self.report)
-                }
-                Ok(_) => Ok(()),
-                Err(error) => push::verify(self.target, &sha, self.report).map_err(|_| error),
-            }
+            self.custom_push(step, kind, progress)
         };
         if let Err(err) = result {
-            if self.report.commit_sha.as_deref() != Some(&sha) {
-                Recovery::save(self.recovery_path, self.target, self.report)?;
+            if resumable {
+                if self.report.commit_sha != before {
+                    Recovery::save(self.recovery_path, self.target, self.report)?;
+                }
+                eprintln!(
+                    "[push] Local commit retained. Check the failure and use auto-push --resume to retry this SHA."
+                );
             }
-            eprintln!(
-                "[push] Local commit retained. Check the failure and use auto-push --resume to retry this SHA."
-            );
             return Err(err);
         }
         self.report.push_status = "pushed";
         progress.commits.clear();
-        if std::fs::remove_file(self.recovery_path).is_err() {
+        if resumable && std::fs::remove_file(self.recovery_path).is_err() {
             eprintln!("[push] Warning: could not clear recovery state");
         }
-        if self.report.commit_sha.as_deref() != Some(&sha) {
-            self.vars.insert(
-                "commit_hash".into(),
-                git::run_git(&["rev-parse", "--short", "HEAD"])?,
-            );
+        if kind == Kind::Builtin && self.report.commit_sha != before {
+            self.refresh_commit_captures()?;
         }
-        Ok(())
+        result
+    }
+
+    fn custom_push(
+        &mut self,
+        step: &PipelineCommand,
+        kind: Kind,
+        progress: &mut Progress,
+    ) -> Result<(String, &'static str)> {
+        let result = self.run_custom(step, progress, kind);
+        match result {
+            Err(error) => {
+                if kind == Kind::Plain && step.on_error.is_none() && !process::interrupted() {
+                    eprintln!("[push] {}", sanitize::redact(&error.to_string()));
+                    // Check the post-step HEAD. Compound, sibling and tag
+                    // failures cannot be recovered by proving branch delivery.
+                    if let Ok(sha) = git::head()
+                        && self.report.commit_sha.as_ref() == Some(&sha)
+                        && push::verify(self.target, &sha, self.report).is_ok()
+                    {
+                        return Ok((String::new(), "recovered"));
+                    }
+                }
+                Err(error)
+            }
+            Ok((captured, status)) => {
+                if self.config.verify_pushed || commit_step(step) || status == "recovered" {
+                    let sha = git::head()?;
+                    if self.report.commit_sha.as_ref() != Some(&sha) {
+                        bail!("HEAD changed before push verification");
+                    }
+                    push::verify(self.target, &sha, self.report).inspect_err(|_| {
+                        self.report.error_code = Some("verification_failed");
+                    })?;
+                }
+                Ok((captured, status))
+            }
+        }
     }
 }
 
@@ -718,6 +882,7 @@ mod tests {
             branch: "main".into(),
         };
         let mut report = Report::default();
+        let planned = push_step::prepare(commands, &config, &target, vars);
         Pipeline {
             config: &config,
             flags: &flags,
@@ -728,7 +893,7 @@ mod tests {
             report: &mut report,
             recovery_path: Path::new("unused"),
         }
-        .run(commands)
+        .run(&planned)
     }
 
     fn execute_command_split(cmd: &str, interactive: bool) -> Result<(String, bool)> {

@@ -2,8 +2,8 @@
 //! remote-tracking ref is never evidence of delivery.
 use crate::config::PushPolicy;
 use crate::git::{self, Upstream};
-use crate::process;
 use crate::report::Report;
+use crate::{process, sanitize};
 use anyhow::{Context, Result, bail};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -12,10 +12,7 @@ const ATTEMPTS: usize = 3;
 
 fn git_output(args: &[&str]) -> Result<Output> {
     process::run(
-        Command::new("git")
-            .args(args)
-            .env("LC_ALL", "C")
-            .env("GIT_TERMINAL_PROMPT", "0"),
+        Command::new("git").args(args).env("LC_ALL", "C"),
         None,
         false,
     )
@@ -39,7 +36,7 @@ fn ancestor(older: &str, newer: &str) -> Result<bool> {
 }
 
 /// Fetch by remote name normally. If pushurl differs, inspect that endpoint
-/// instead. Never put transport URLs in public output or error contexts.
+/// instead. Keep credentials out of diagnostics and recovery records.
 fn destination(target: &Upstream) -> Result<String> {
     let urls = git::run_git(&["remote", "get-url", "--push", "--all", &target.remote])?;
     if urls.lines().count() != 1 {
@@ -52,25 +49,45 @@ fn destination(target: &Upstream) -> Result<String> {
     }
 }
 
+pub fn validate_destination(target: &Upstream) -> Result<()> {
+    destination(target).map(|_| ())
+}
+
+fn retry_network(attempt: usize, cause: &str, operation: &str) -> bool {
+    if cause != "network_error" || attempt >= ATTEMPTS {
+        return false;
+    }
+    eprintln!("[push] git {operation}: transient network failure; retrying");
+    std::thread::sleep(Duration::from_millis(200 * attempt as u64));
+    true
+}
+
 fn fetch_tip(target: &Upstream) -> Result<Option<String>> {
     let dest = destination(target)?;
     let reference = format!("refs/heads/{}", target.branch);
-    let out = git_output(&[
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--",
-        &dest,
-        &reference,
-    ])?;
-    if !out.status.success() {
+    for attempt in 1..=ATTEMPTS {
+        let out = git_output(&[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            &dest,
+            &reference,
+        ])?;
+        if out.status.success() {
+            return git::run_git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).map(Some);
+        }
         let reason = String::from_utf8_lossy(&out.stderr);
         if reason.contains("couldn't find remote ref") {
             return Ok(None);
         }
-        bail!("git fetch failed ({}, {})", out.status, classify(&reason));
+        sanitize::print_failure(&out);
+        let cause = classify(&reason);
+        if !retry_network(attempt, cause, "fetch") {
+            bail!("git fetch failed ({}, {cause})", out.status);
+        }
     }
-    git::run_git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).map(Some)
+    bail!("fetch attempts exhausted")
 }
 
 fn moved(base: &str, tip: Option<&str>, report: &mut Report) -> Result<()> {
@@ -323,10 +340,11 @@ fn rebase_run(
     ]);
     if !out.as_ref().is_ok_and(|result| result.status.success()) {
         if git::in_progress()?.contains(&"rebase") {
-            git::run_git(&["rebase", "--abort"])
+            git::run_worktree_step(&["rebase", "--abort"])
                 .context("rebase failed; git rebase --abort also failed")?;
         }
         let out = out?;
+        sanitize::print_failure(&out);
         report.error_code = Some("rebase_conflict");
         bail!(
             "git rebase failed ({}); unpublished commit preserved",
@@ -425,6 +443,8 @@ pub fn push(
             return Ok(());
         }
 
+        sanitize::print_failure(&out);
+        eprintln!("[push] git push failed ({})", out.status);
         let mut cause = classify(&format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stdout),
@@ -455,12 +475,7 @@ pub fn push(
         {
             return moved(&base, tip, report);
         }
-        if attempt < ATTEMPTS && cause == "network_error" {
-            eprintln!(
-                "[push] git push {}: transient network failure; retrying",
-                out.status
-            );
-            std::thread::sleep(Duration::from_millis(200 * attempt as u64));
+        if retry_network(attempt, cause, "push") {
             continue;
         }
         if attempt < ATTEMPTS

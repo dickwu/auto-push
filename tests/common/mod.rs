@@ -41,6 +41,11 @@ pub fn isolated(name: &str) -> Command {
         "GIT_TEMPLATE_DIR",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH_VARIANT",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
     ] {
         cmd.env_remove(key);
     }
@@ -368,28 +373,37 @@ impl PipelineWorkspace {
         hook
     }
 
-    pub fn run_with_git(&self, script: &str, args: &[&str], success: bool) -> Output {
+    /// Intercept selected Git calls, falling through to the real Git after
+    /// restoring PATH so nested commands cannot recursively invoke the stub.
+    pub fn with_git_wrapper(&self, body: &str) -> Command {
         let bin = self.root.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         self.script(
             "bin/git",
             &format!(
                 r#"export PATH="$REAL_PATH"
-if [ "$1" = push ]; then
-  echo "$@" >> ../attempts
-  {script}
-fi
+{body}
 exec git "$@""#
             ),
         );
         let real = std::env::var("PATH").unwrap();
+        let mut cmd = self.command();
+        cmd.env("REAL_PATH", &real)
+            .env("PATH", format!("{}:{real}", bin.display()));
+        cmd
+    }
+
+    pub fn run_with_git(&self, script: &str, args: &[&str], success: bool) -> Output {
         let out = self
-            .command()
+            .with_git_wrapper(&format!(
+                r#"if [ "$1" = push ]; then
+  echo "$@" >> ../attempts
+  {script}
+fi"#
+            ))
             .args(args)
             .arg("--result-file")
             .arg(self.result_path())
-            .env("REAL_PATH", &real)
-            .env("PATH", format!("{}:{real}", bin.display()))
             .output()
             .unwrap();
         assert_eq!(out.status.success(), success, "{}", combined_output(&out));

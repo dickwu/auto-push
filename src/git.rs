@@ -1,12 +1,31 @@
 use anyhow::{Context, Result, bail};
-use std::process::Command;
+use std::process::{Command, Output};
 
-pub fn run_git(args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+fn git_output(args: &[&str]) -> Result<Output> {
+    Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .output()
-        .context("failed to start git")?;
+        .context("failed to start git")
+}
+
+/// Stash cleanup and rebase abort must work even when the supervised
+/// pipeline has been interrupted. Show the complete failure, unlike probes.
+pub fn run_worktree_step(args: &[&str]) -> Result<()> {
+    let output = git_output(args)?;
+    if !output.status.success() {
+        crate::sanitize::print_failure(&output);
+        bail!(
+            "git {} failed ({})",
+            args.first().unwrap_or(&""),
+            output.status
+        );
+    }
+    Ok(())
+}
+
+pub fn run_git(args: &[&str]) -> Result<String> {
+    let output = git_output(args)?;
 
     if !output.status.success() {
         bail!(
@@ -61,11 +80,7 @@ pub fn conflict_files() -> Result<Vec<String>> {
 
 /// Run a git command, returning Ok(output) even on non-zero exit.
 pub fn run_git_check(args: &[&str]) -> Result<(String, String, bool)> {
-    let output = Command::new("git")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(args)
-        .output()
-        .context("failed to start git")?;
+    let output = git_output(args)?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Ok((stdout, stderr, output.status.success()))
@@ -183,6 +198,23 @@ pub fn common_dir() -> Result<std::path::PathBuf> {
 
 pub fn head() -> Result<String> {
     run_git(&["rev-parse", "--verify", "HEAD"])
+}
+
+/// Only an absent branch ref is an unborn HEAD. A failed Git probe or
+/// unreadable commit must not silently turn into a first commit.
+pub fn head_if_exists() -> Result<Option<String>> {
+    match head() {
+        Ok(sha) => Ok(Some(sha)),
+        Err(error) => {
+            let reference = run_git(&["symbolic-ref", "-q", "HEAD"])?;
+            let out = git_output(&["show-ref", "--verify", "--quiet", &reference])?;
+            if reference.starts_with("refs/heads/") && out.status.code() == Some(1) {
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 pub fn ensure_merged() -> Result<()> {

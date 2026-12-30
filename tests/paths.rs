@@ -323,3 +323,61 @@ fn custom_pull_failure_preserves_existing_unrelated_state_in_restricted_mode() {
         "next"
     );
 }
+
+#[test]
+fn restricted_real_fast_forward_preserves_unrelated_index_and_worktree() {
+    let ws = workspace();
+    let other = ws.other_client("remote.txt", "upstream change");
+    git_in(&other, &["push"]);
+    let tip = ws.remote_head();
+    ws.git(&["config", "pull.rebase", "true"]);
+    ws.git(&["config", "rebase.autoStash", "true"]);
+    ws.write("base.txt", "staged");
+    ws.git(&["add", "base.txt"]);
+    ws.write("base.txt", "unstaged");
+    ws.write("version", "2");
+    ws.run(&["--path", "version", "--verify-pushed"], true);
+    assert_eq!(ws.git(&["rev-parse", "HEAD^"]), tip);
+    assert_eq!(ws.git(&["show", "HEAD:remote.txt"]), "upstream change");
+    assert_eq!(ws.git(&["show", "HEAD:base.txt"]), "base");
+    assert_eq!(ws.git(&["show", ":base.txt"]), "staged");
+    assert_eq!(
+        fs::read_to_string(ws.repo().join("base.txt")).unwrap(),
+        "unstaged"
+    );
+    assert_eq!(ws.git(&["diff", "--name-only", "HEAD^", "HEAD"]), "version");
+    assert!(ws.git(&["stash", "list"]).is_empty());
+    assert_eq!(ws.head(), ws.remote_head());
+}
+
+#[test]
+fn auth_sources_and_markdown_heading_are_valid_but_credentials_need_explicit_opt_in() {
+    let ws = workspace();
+    for name in [
+        "auth.test.ts",
+        "auth.recordPin.test.ts",
+        "auth.service.ts",
+        "auth.vue",
+        "auth.module.css",
+        "auth.md",
+        "credentials.test.rb",
+    ] {
+        ws.write(name, "Install\n=======\n");
+    }
+    ws.run(&["-m", "sources"], true);
+    assert_eq!(
+        ws.git(&["diff", "--name-only", "HEAD^", "HEAD"])
+            .lines()
+            .count(),
+        7
+    );
+    ws.write("auth.toml", "dummy fixture");
+    ws.write("test.p8", "dummy fixture");
+    let before = ws.head();
+    let out = ws.run(&["-m", "protected"], false);
+    assert_eq!(ws.head(), before);
+    assert!(combined_output(&out).contains("--allow-sensitive"));
+    ws.run(&["--allow-sensitive", "-m", "test credentials"], true);
+    assert_eq!(ws.git(&["show", "HEAD:auth.toml"]), "dummy fixture");
+    assert_eq!(ws.git(&["show", "HEAD:test.p8"]), "dummy fixture");
+}

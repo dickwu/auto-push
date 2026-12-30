@@ -1,0 +1,68 @@
+{
+  "pipeline": [
+    {
+      "name": "stash",
+      "run": "git stash push -m 'auto-push auto-stash' || true",
+      "description": "Stash uncommitted changes"
+    },
+    {
+      "name": "pull",
+      "run": "git pull",
+      "description": "Pull latest changes"
+    },
+    {
+      "name": "unstash",
+      "run": "git stash pop || true",
+      "description": "Restore stashed changes"
+    },
+    {
+      "name": "stage",
+      "run": "git add -A",
+      "description": "Stage all changes"
+    },
+    {
+      "name": "check-staged",
+      "run": "git diff --cached --quiet && echo 'Nothing to commit' && exit 1 || true",
+      "description": "Check for staged changes"
+    },
+    {
+      "name": "generate",
+      "command": "claude",
+      "args": [
+        "-p",
+        "Generate a commit message for this diff:\n\n{{ diff }}",
+        "--system-prompt",
+        "{{ system_prompt }}",
+        "--output-format",
+        "text",
+        "--no-session-persistence",
+        "--tools",
+        ""
+      ],
+      "capture": "commit_message",
+      "description": "Generate commit message with AI"
+    },
+    {
+      "name": "commit",
+      "command": "git",
+      "args": ["commit", "-m", "{{ commit_message }}"],
+      "description": "Create commit",
+      "capture_after": [
+        {
+          "name": "commit_hash",
+          "run": "git rev-parse --short HEAD"
+        },
+        {
+          "name": "commit_summary",
+          "run": "git log -1 --format=%s"
+        }
+      ]
+    },
+    {
+      "name": "push",
+      "run": "git push origin {{ branch }}",
+      "description": "Push to remote",
+      "on_error": "git pull origin {{ branch }} && git push origin {{ branch }}"
+    }
+  ]
+}

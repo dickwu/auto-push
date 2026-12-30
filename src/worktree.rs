@@ -9,8 +9,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Never unlink a lock file. Doing so while held lets a new process create a
 /// different inode and acquire an independent lock.
 pub struct RunLock {
-    _local: LockFile,
-    _common: Option<LockFile>,
+    local: LockFile,
+    common: Option<LockFile>,
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // Retire owner metadata while we still hold both locks. A short
+        // check_busy probe never writes an owner and must not change the file.
+        let _ = self.local.0.set_len(0);
+        if let Some(common) = &self.common {
+            let _ = common.0.set_len(0);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -31,7 +42,7 @@ impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "locked: another auto-push is running")?;
         if let Some(pid) = self.0 {
-            write!(f, " (PID {pid})")?;
+            write!(f, " (last recorded PID {pid})")?;
         }
         Ok(())
     }
@@ -90,8 +101,8 @@ impl RunLock {
             None
         };
         Ok(Self {
-            _local: lock(dir)?,
-            _common: common_lock,
+            local: lock(dir)?,
+            common: common_lock,
         })
     }
 }
@@ -125,11 +136,14 @@ pub struct Stash {
 }
 
 impl Stash {
-    pub fn save(&mut self) -> Result<()> {
+    pub fn save(&mut self, include_untracked: bool) -> Result<()> {
         if self.oid.is_some() {
             bail!("an auto-push stash is already outstanding");
         }
         git::ensure_merged()?;
+        if git::head_if_exists()?.is_none() {
+            return Ok(());
+        }
         let token = format!(
             "auto-push auto-stash {}-{}",
             std::process::id(),
@@ -137,15 +151,35 @@ impl Stash {
         );
         // The command may leave a stash even if resetting the index fails.
         // Resolve by our unique token, never by assuming stash@{0} is ours.
-        let outcome = git::run_git(&["stash", "push", "-m", &token]);
-        self.oid = stashes()?
-            .into_iter()
-            .find(|(_, subject)| subject.ends_with(&token))
-            .map(|(oid, _)| oid);
+        let mut args = vec!["stash", "push", "-m", &token];
+        if include_untracked {
+            args.push("--include-untracked");
+        }
+        let outcome = git::run_worktree_step(&args);
+        let list = stashes();
+        if let Ok(entries) = &list {
+            self.oid = entries
+                .iter()
+                .find(|(_, subject)| subject.ends_with(&token))
+                .map(|(oid, _)| oid.clone());
+        } else {
+            // The stash reflog may still be readable. Search all entries
+            // by token, even if another client has since pushed a stash.
+            if let Ok(log) = git::run_git(&["reflog", "show", "--format=%H%x09%gs", "refs/stash"]) {
+                self.oid = log
+                    .lines()
+                    .filter_map(|line| line.split_once('\t'))
+                    .find(|(_, subject)| subject.ends_with(&token))
+                    .map(|(oid, _)| oid.to_owned());
+            }
+            list.context(
+                "could not inspect the new stash; check git stash list before continuing",
+            )?;
+        }
         self.restore_attempted = false;
-        outcome.context("could not stash tracked changes")?;
+        outcome.context("could not stash changes")?;
         if let Some(oid) = &self.oid {
-            println!("[stash] Saved tracked changes as {oid}");
+            println!("[stash] Saved changes as {oid}");
         }
         Ok(())
     }
@@ -162,7 +196,7 @@ impl Stash {
         if !git::in_progress()?.is_empty() {
             bail!("Git operation in progress; retaining auto-push stash");
         }
-        git::run_git(&["stash", "apply", "--index", oid])
+        git::run_worktree_step(&["stash", "apply", "--index", oid])
             .context("stash restore failed or conflicted")?;
         git::ensure_merged()?;
         // Git accepts an OID for apply but requires a reflog selector for
@@ -175,7 +209,7 @@ impl Stash {
         if git::run_git(&["rev-parse", "--verify", &selector])? != oid {
             bail!("stash stack changed during restore; nothing dropped");
         }
-        git::run_git(&["stash", "drop", &selector])
+        git::run_worktree_step(&["stash", "drop", &selector])
             .context("restored stash could not be dropped")?;
         self.oid = None;
         Ok(())
@@ -193,7 +227,7 @@ impl Stash {
         }
         if let Some(oid) = &self.oid {
             eprintln!(
-                "[stash] Retained {oid}. Inspect with git stash show {oid}. To recover in a clean worktree: git stash apply --index {oid}"
+                "[stash] Retained {oid}. Inspect with git stash show {oid}. To recover in a clean worktree: git stash apply --index {oid}. If the index cannot be restored, try git stash apply {oid} in a clean worktree."
             );
         }
     }

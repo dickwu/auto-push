@@ -2,7 +2,7 @@
 //! whether it exists, and never print arguments, remote URLs or signing keys.
 use crate::config::{self, AppConfig, PipelineCommand};
 use crate::git::{self, Upstream};
-use crate::{pipeline, template, worktree};
+use crate::{pipeline, push_step, template, worktree};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -44,68 +44,52 @@ fn display_check(step: &str, command: &str) {
     );
 }
 
-fn explicit_target(words: &[String]) -> Option<(&str, &str)> {
-    if words.first()? != "git" || words.get(1)? != "push" {
-        return None;
-    }
-    let mut positionals = words[2..].iter().filter(|word| !word.starts_with('-'));
-    let remote = positionals.next()?;
-    let dest = positionals
-        .next()?
-        .rsplit(':')
-        .next()?
-        .trim_start_matches("refs/heads/");
-    Some((remote, dest))
-}
-
-/// Report stale destinations even for replaced legacy commands. Only an
-/// active, unreplaced mismatch can actually push to the wrong place.
+/// Keep diagnostics and execution on the same interpretation of each step.
+/// Uncertain and auxiliary commands are never rewritten to fix a warning.
 pub fn warn_push_targets(
     config: &AppConfig,
     target: &Upstream,
-    vars: &HashMap<String, String>,
+    planned: &[push_step::Plan<'_>],
     skip: &[String],
 ) -> bool {
     let mut mismatch = false;
-    for step in config.pipeline.iter().flatten() {
-        let mut commands = Vec::new();
-        if let Some(cmd) = &step.command {
-            let mut words = vec![cmd.clone()];
-            words.extend(
-                step.args
-                    .iter()
-                    .flatten()
-                    .map(|arg| template::render_raw(arg, vars)),
+    for plan in planned {
+        let step = plan.step;
+        if let Some(branch) = &plan.mismatch {
+            let action = if plan.kind == push_step::Kind::Builtin {
+                "using built-in upstream push"
+            } else {
+                mismatch |= !skip.contains(&step.name);
+                "correct the destination or set the push step to builtin push"
+            };
+            eprintln!(
+                "[doctor] Warning: explicit push in '{}' targets {}/{} which differs from upstream {}/{}; {action}",
+                step.name, target.remote, branch, target.remote, target.branch
             );
-            commands.push(words);
+        } else if matches!(
+            plan.kind,
+            push_step::Kind::Auxiliary | push_step::Kind::Custom
+        ) {
+            eprintln!(
+                "[doctor] Warning: '{}' uses a custom push. Check its destination and side effects.",
+                step.name
+            );
         }
-        for raw in step.run.iter().chain(&step.on_error) {
-            commands.extend(template::shell_commands(&template::render_shell(raw, vars)));
-        }
-        for words in commands {
-            if let Some((remote, dest)) = explicit_target(&words) {
-                let branch = if dest == "HEAD" {
-                    vars.get("branch").map_or(dest, String::as_str)
-                } else {
-                    dest
-                };
-                if remote != target.remote || branch != target.branch {
-                    let action = if pipeline::builtin_push(step, config) {
-                        "using built-in upstream push"
-                    } else {
-                        mismatch |= !skip.contains(&step.name);
-                        "use --push-policy fail to select the built-in push"
-                    };
-                    eprintln!(
-                        "[doctor] Warning: explicit push in '{}' targets {}/{} which differs from upstream {}/{}; {action}",
-                        step.name,
-                        crate::sanitize::redact(remote),
-                        crate::sanitize::redact(branch),
-                        target.remote,
-                        target.branch
-                    );
-                }
-            }
+        if plan.kind == push_step::Kind::Builtin
+            && step.on_error.is_some()
+            && !skip.contains(&step.name)
+        {
+            let policy = if config.expected_base.is_none()
+                && config.push_policy == Some(config::PushPolicy::Rebase)
+            {
+                "rebase only this run's unpublished commits on a push race"
+            } else {
+                "fail on a push race and keep the local commit"
+            };
+            eprintln!(
+                "[config] Warning: replacing saved on_error for '{}' with built-in upstream retries without git pull. The saved handler will not run. The new policy will {policy}.",
+                step.name
+            );
         }
     }
     mismatch
@@ -234,28 +218,6 @@ mod tests {
         assert_eq!(
             shell_executables("X=1 my-check 'skip || nope' && git status | cat"),
             ["my-check", "git", "cat"]
-        );
-    }
-
-    #[test]
-    fn parses_retry_target_and_refspec() {
-        assert_eq!(
-            template::shell_commands("sleep 2 && git push origin rel-1")
-                .iter()
-                .find_map(|words| explicit_target(words)),
-            Some(("origin", "rel-1"))
-        );
-        assert_eq!(
-            template::shell_commands("git push --porcelain upstream HEAD:refs/heads/master")
-                .iter()
-                .find_map(|words| explicit_target(words)),
-            Some(("upstream", "master"))
-        );
-        assert!(
-            template::shell_commands("git push")
-                .iter()
-                .find_map(|words| explicit_target(words))
-                .is_none()
         );
     }
 }

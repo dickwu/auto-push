@@ -105,6 +105,7 @@ pub enum PushPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum Builtin {
     Stash,
+    StashUntracked,
     #[serde(alias = "unstash")]
     Restore,
     Push,
@@ -378,6 +379,14 @@ fn load_layers(
     {
         upgrade_legacy_stash(steps);
     }
+    for step in config.pipeline.iter().flatten() {
+        if has_stash_pop(step) {
+            eprintln!(
+                "[config] Warning: '{}' still uses git stash pop and may restore an unrelated stash. Use the built-in stash and restore pair.",
+                step.name
+            );
+        }
+    }
     Ok(LoadedConfig {
         config,
         sources,
@@ -497,11 +506,16 @@ fn upgrade_legacy_stash(steps: &mut [PipelineCommand]) {
             Some(
                 "git stash push -m 'auto-push auto-stash' || true"
                 | "git stash push -m 'auto-push' || true",
-            ) => pending = Some(i),
-            Some("git stash pop || true") => {
-                if let Some(owner) = pending.take() {
+            ) => pending = Some((i, Builtin::Stash, "git stash pop || true")),
+            Some("git stash --include-untracked") => {
+                pending = Some((i, Builtin::StashUntracked, "git stash pop"));
+            }
+            Some(pop @ ("git stash pop" | "git stash pop || true")) => {
+                if let Some((owner, builtin, expected)) = pending.take()
+                    && pop == expected
+                {
                     steps[owner].run = None;
-                    steps[owner].builtin = Some(Builtin::Stash);
+                    steps[owner].builtin = Some(builtin);
                     steps[i].run = None;
                     steps[i].builtin = Some(Builtin::Restore);
                 }
@@ -509,6 +523,19 @@ fn upgrade_legacy_stash(steps: &mut [PipelineCommand]) {
             _ => {}
         }
     }
+}
+
+fn has_stash_pop(step: &PipelineCommand) -> bool {
+    let pop = |args: &[String]| matches!(args, [verb, op, ..] if verb == "stash" && op == "pop");
+    if step.command.as_deref() == Some("git") && step.args.as_deref().is_some_and(pop) {
+        return true;
+    }
+    step.run
+        .iter()
+        .chain(&step.on_error)
+        .chain(step.capture_after.iter().flatten().map(|e| &e.run))
+        .flat_map(|script| crate::template::shell_commands(script))
+        .any(|words| matches!(words.as_slice(), [cmd, args @ ..] if cmd == "git" && pop(args)))
 }
 
 /// Deep merge `overlay` into `base`. Objects are recursively merged.

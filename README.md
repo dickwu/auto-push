@@ -4,7 +4,7 @@ Run a configurable Git pipeline to pull, stage, generate a commit message, commi
 
 ## Prerequisites
 
-- [git](https://git-scm.com)
+- [Git 2.31 or later](https://github.com/git/git/blob/master/Documentation/RelNotes/2.31.0.adoc) for absolute Git paths. Use [Git 2.38 or later](https://github.com/git/git/blob/master/Documentation/RelNotes/2.38.0.adoc) for `--push-policy rebase`, which disables automatic ref updates with `--no-update-refs`.
 - For AI messages, [claude](https://claude.ai/code) (default), [codex](https://github.com/openai/codex), [ollama](https://ollama.com), or any custom CLI
 
 ## Install
@@ -93,19 +93,29 @@ auto-push --resume --result-file "$(git rev-parse --git-dir)/release-result.json
 
 ### Minimum versions
 
-**Hardening build** below means **v0.9.1 plus the unreleased changes on `feat/release-hardening`**. No tagged version includes them yet. The source build still reports v0.9.1. Check `auto-push --help` for `--expected-base` and `--verify-pushed` before using it in a release job. Older binaries can silently ignore new JSON keys.
+Use auto-push **0.10.0** or later for the release command above. Check `auto-push --version` before upgrading a job. Older binaries can silently ignore new JSON keys.
 
 | Feature | Minimum auto-push |
 |---|---|
 | Pipeline, `--skip`, `--var key=value` | v0.7.0 |
 | Push to the tracked remote branch even when the local name differs | v0.9.0 |
-| Fallback and deterministic message templates, custom generation deadlines, CLI variables in validation | Hardening build |
-| Owned stash/restore, legacy pair migration, conflict guards | Hardening build |
-| `on_error_action`, JSON result v1, verification, resume and completion hook | Hardening build |
-| Built-in push policies, retries, `--expected-base` and live staged variables | Hardening build |
-| Path selection, sensitive-file guard, no-op and required-change modes | Hardening build |
-| Read-only previews, `--doctor`, explicit/required/shared config and unknown-key warnings | Hardening build |
-| Process locks and linked-worktree serialization | Hardening build |
+| Fallback and deterministic message templates, custom generation deadlines, CLI variables in validation | 0.10.0 |
+| Owned stash/restore, legacy pair migration, conflict guards | 0.10.0 |
+| `on_error_action`, JSON result v1, verification, resume and completion hook | 0.10.0 |
+| Built-in push policies, retries, `--expected-base` and live staged variables | 0.10.0 |
+| Path selection, sensitive-file guard, no-op and required-change modes | 0.10.0 |
+| Read-only previews, `--doctor`, explicit/required/shared config and unknown-key warnings | 0.10.0 |
+| Process locks and linked-worktree serialization | 0.10.0 |
+
+### Upgrading from 0.9.x
+
+Keep your saved pipeline. Config layers still replace the entire `pipeline` array, and compatibility upgrades happen in memory. Run `auto-push --doctor` and `auto-push --dry-run` to inspect the target and commands before a release.
+
+- A plain `git pull` honors your Git merge or rebase settings. With path restrictions, auto-push uses a fast-forward-only pull with rebase and autostash disabled. With `--expected-base`, it checks the remote without integrating changes. On an unborn branch it skips the built-in stash and ordinary pull so the first commit can be pushed to an empty remote.
+- A saved step named `push` can use the built-in policy when the whole step is one plain upstream push. The old same-name branch templates are recognized so a release branch still lands on its tracked branch. Auto-push announces when it replaces a saved `on_error` retry. In particular, the old sleep/pull/push retry now uses bounded network retries and the default policy stops on a race.
+- Tag pushes, other remotes, deploy mappings such as `main:production`, push options, runtime destinations and compound shell commands run as written. An auxiliary push does not record delivery of the main branch. A failed sibling, tag or deploy command fails the run even if the main commit is already upstream.
+- Review any saved steps and handlers that use `--no-verify`, `git commit -n`, `--amend`, hook overrides, force refspecs, `--force*` or `--mirror`. Auto-push refuses these direct Git operations before making changes. External scripts are trusted code and must follow the same rules.
+- Failed checks, pulls and Git hooks print their redacted output. AI prompts and failed provider output remain private. Untimed commands stay in the foreground on a terminal. Without a terminal, Git prompts are disabled and OpenSSH runs with `BatchMode=yes`. Configure credentials in advance for unattended jobs.
 
 ### Choose the message
 
@@ -118,29 +128,31 @@ auto-push --var release_version=1.0.458 \
   --fallback-message 'chore(release): v{{ release_version }}' --generate-timeout-secs 15
 ```
 
-The top-level keys `message_template` and `fallback_message` also work as aliases for their `generate` settings. The timeout covers saved shell and argv steps named `generate` or capturing `commit_message`. Set `generate.timeout_secs` in seconds. Zero or unset gives 60 seconds with fallback and no deadline otherwise. A timeout terminates the command's process group, including ordinary shell children. The terminal warning and `fallback_reason` give a short reason. Failed AI output, prompts, and diffs are withheld. Standard commits pass the message as a Git argument. Custom shell commit steps receive the message as `$1` when rendering `{{ commit_message }}`.
+The top-level keys `message_template` and `fallback_message` also work as aliases for their `generate` settings. The timeout covers shell and argv steps with `"capture": "commit_message"`. A step named `generate` without that capture runs as an ordinary command even with `-m`. Set `generate.timeout_secs` in seconds. Zero or unset gives 60 seconds with fallback and no deadline otherwise. A timeout terminates the command's process group, including ordinary shell children. The terminal warning and `fallback_reason` give a short reason. Failed AI output, prompts, and diffs are withheld. Standard commits pass the message as a Git argument. Custom shell commit steps receive the message as `$1` when rendering `{{ commit_message }}`.
 
 ### Stash, conflicts, and locks
 
-The default stash saves tracked changes under a unique name. Restore applies **only that OID** with `--index` to preserve the staged/unstaged split. No stash means no restore. The entry is dropped only after a clean apply. On a failed pull or an interrupt (Ctrl-C or SIGTERM), auto-push makes a best-effort restore. It stops before staging, committing or pushing with an unmerged index, and refuses newly added conflict-marker lines in the staged diff.
+The default stash saves tracked changes under a unique name. Restore applies **only that OID** with `--index` to preserve the staged/unstaged split. No stash means no restore. The entry is dropped only after a clean apply. On a failed pull or an interrupt (Ctrl-C, SIGTERM or SIGHUP), auto-push makes a best-effort restore. It stops before staging, committing or pushing with an unmerged index, and refuses new conflict markers in the staged diff. A Markdown heading underline of `=======` is allowed.
 
-For a retained stash, inspect `git stash show <oid>`. Resolve any existing Git operation first. In a clean worktree, recover with `git stash apply --index <oid>`. Check the restored files before manually dropping the corresponding entry. Startup warns about earlier auto-push stashes and leaves them alone.
+For a retained stash, inspect `git stash show <oid>`. Resolve any existing Git operation first. In a clean worktree, recover with `git stash apply --index <oid>`. If restoring the index fails, try `git stash apply <oid>` in a clean worktree. This restores file changes without reconstructing the staged split. Check the restored files before manually dropping the corresponding entry. Startup warns about earlier auto-push stashes and leaves them alone.
 
-The exact legacy pair `git stash push -m 'auto-push auto-stash' || true` and `git stash pop || true` upgrades in memory. The older documented label `'auto-push'` is recognized too. Other commands are left as written. Set `"safe_stash": false` only to keep the original legacy shell behavior, which can pop an unrelated stash.
+The exact legacy pair `git stash push -m 'auto-push auto-stash' || true` and `git stash pop || true` upgrades in memory. The older documented label `'auto-push'` is recognized too. The 0.9.x smart-init pair `git stash --include-untracked` and `git stash pop` upgrades to `stash_untracked` and `restore`, preserving untracked files. Other commands are left as written. Startup warns about remaining `git stash pop` commands. Set `"safe_stash": false` only to keep the original legacy shell behavior, which can pop an unrelated stash.
 
-A mutating run takes a nonblocking OS lock in the worktree Git directory and serializes linked worktrees using their common Git directory. A second run fails with `locked` and the holder PID when available. The OS releases the lock on exit or death. The lock file remains for reuse. Read-only commands can run concurrently.
+A mutating run takes a nonblocking OS lock in the worktree Git directory and serializes linked worktrees using their common Git directory. A second run fails with `locked` and the last recorded PID when available. The PID is advisory after a crash. The OS releases the lock on exit or death. The lock file remains for reuse. Read-only commands can run concurrently.
 
 ### Push policy and build identity
 
-The default push and recognized legacy pushes use `git push --porcelain` with the resolved upstream refspec. Set `--push-policy fail` or `"push_policy": "fail"` to select the built-in operation for an existing `push` step, including its retry behavior. The normal pull fast-forwards only. No built-in command forces a push, bypasses hooks, or amends published commits.
+The built-in push uses `git push --porcelain` with the resolved upstream refspec. It requires a single push URL and checks this before staging or committing. A bare custom push with a separate Git push remote or refspec keeps that route. Set `--push-policy fail` or `"push_policy": "fail"` to select the built-in operation for a plain `push` step. Neither this option nor `--expected-base` replaces a compound command. No built-in command forces a push, skips Git hooks or amends history.
 
-- **fail** is the default. Stop on a non-fast-forward. Authentication, protected-branch and server hook rejections stop immediately. Transient transport errors get up to three attempts total, with bounded backoff. If a failed client response hides an accepted update, remote verification can still establish success.
+- **fail** is the default. Stop on a non-fast-forward. Authentication, protected-branch and server hook rejections stop immediately. Pushes and upstream tip fetches each get up to three attempts for transient transport errors, with bounded backoff. A failed push still prints its error. Only a single plain push to the tracked upstream can recover by proving delivery after a lost response.
 - **rebase** is for ordinary development. The upstream must contain the parent of this run's first unpublished commit. The worktree and index must be clean of tracked changes. The engine checks advertised remote refs for prior publication and can fetch missing history for that check. It refuses to rebase when history is shallow or publication cannot be ruled out. Only the exact linear sequence of commits recorded during this run can be replayed. A conflicting rebase is aborted. The retry limit and upstream target stay the same.
-- **`--expected-base <sha>`** or `expected_base` takes precedence over rebase. The local checkout must start at that commit. The release checks the fetched upstream before pull, generation, commit and push. It never silently integrates incoming changes. A newer or divergent remote stops the run with `remote_moved` and lists incoming SHAs. The local work stays recoverable. A later decision to integrate changes requires a new run with the intended base.
+- **`--expected-base <sha>`** or `expected_base` takes precedence over rebase. The local checkout must start at that commit. The release checks the fetched upstream before pull, generation, commit and push. It skips a plain pull and refuses custom pull commands that could integrate incoming changes. A newer or divergent remote stops the run with `remote_moved` and lists incoming SHAs. The local work stays recoverable. A later decision to integrate changes requires a new run with the intended base.
 
-`--verify-pushed` or `verify_pushed` checks the actual push destination. An exact tip and a tip that has advanced to a descendant both establish delivery. A missing commit fails verification. A successful push without verification has no independent proof. An intentionally skipped push leaves a new commit `local_only`.
+`--verify-pushed` or `verify_pushed` checks the actual push destination. An exact tip and a tip that has advanced to a descendant both establish delivery. A missing commit fails verification. A successful push without verification has no independent proof. An intentionally skipped push leaves a new commit `local_only`. A combined `git commit … && git push` records and verifies the resulting HEAD. Custom scripts that commit between steps also update the result. A sibling commit or a successful optional commit such as `git commit -m update || true` can leave this checkout unchanged.
 
-`--resume` reads `auto-push-resume.json` in the worktree's Git directory, verifies the branch, HEAD, push destination and history, and retries the recorded SHA only. It never reruns the pipeline, generates a message, creates a commit, or rebases. An already delivered SHA is verified without another push. A skipped push creates no recovery record.
+A saved custom `on_error` handler runs on failure unless the startup notice explicitly upgrades it to built-in retries. A successful retry of a plain upstream push must pass verification against HEAD after the handler, including after a merge or rebase. Other handlers need `"on_error_action": "continue"` to recover. An explicit `"on_error_action": "fail"` keeps the step failed.
+
+`--resume` reads `auto-push-resume.json` in the worktree's Git directory, verifies the branch, HEAD, push destination and history, and retries the recorded SHA only. It never reruns the pipeline, generates a message, creates a commit, or rebases. An already delivered SHA is verified without another push. Skipped, auxiliary and compound pushes create no recovery record. Check the affected repositories and any later commands separately after a compound failure.
 
 ### Select files and handle no changes
 
@@ -153,9 +165,13 @@ auto-push --dry-run --path package.json
 
 Matching additions, modifications and deletions are staged. Only selected paths are passed to the standard commit, even with unrelated files already staged. The generated diff is scoped too. In restricted mode, the built-in stash leaves the index and worktree in place. A fast-forward that would overwrite local work stops. Unsupported custom stage or commit steps are refused before the pipeline runs. Without selection, the standard stage includes all ordinary changes.
 
-New sensitive filenames such as `.env`, `.env.*`, private keys, `.npmrc`, `.netrc` and common credential files block staging or commit. Only the filename is reported. The template exceptions are `.env.example`, `.env.sample` and `.env.template`. Existing tracked files can still be edited. Treat this as a filename check and review your diff for embedded secrets.
+New sensitive filenames such as `.env`, `.env.*`, private keys, `.npmrc`, `.netrc` and common credential files block staging or commit. Only the filename is reported. Names such as `auth.json`, `credentials.yaml`, `auth.toml` and `credentials.ini` are guarded, while `auth.test.ts`, `auth.vue` and `auth.md` are ordinary source files. The template exceptions are `.env.example`, `.env.sample` and `.env.template`. Existing tracked files can still be edited. Review the diff for embedded secrets. Use `--allow-sensitive` (alias `--allow-sensitive-files`) only for a reviewed exception. It permits newly added sensitive files for this invocation, including in the diff supplied to an AI provider. Use a manual message and a narrow path for a non-secret fixture.
 
-`--allow-no-changes` (alias `--allow-noop`) or `"allow_no_changes": true` skips generation and commit when nothing selected changed. Push can still deliver earlier local commits. A successful no-op exits zero with status `no_changes`. Use `--require-changes` to override this setting and require a new commit.
+```bash
+auto-push --allow-sensitive --path tests/fixtures/auth.json -m 'test: add dummy credentials'
+```
+
+`--allow-no-changes` (alias `--allow-noop`) or `"allow_no_changes": true` skips message generation and the standard commit when nothing selected changed. Custom commands still run as written. Push can still deliver earlier local commits. A successful no-op exits zero with status `no_changes`. Use `--require-changes` to override this setting and require a new commit.
 
 ### Result file and completion hook
 
@@ -233,7 +249,7 @@ On an ordinary first run without a project config, auto-push detects the project
 - `--show-config` prints the merged JSON to stdout. `--dry-run` previews steps and selected files. `--doctor` lists the version, config sources, changes, stashes, Git operations in progress, upstream target, program availability, AI command, hooks and signing settings. It looks up executables without running them. Shell checks are best effort for compound scripts.
 - All three modes bypass the mutating lock, initialization, fetch, AI, pipeline commands, configured result files and notification hooks. An explicit `--result-file` still requests an output artifact. Without a project file they explain that a normal run would create one.
 - `--config <path>` replaces the shared and local layers for one invocation. `--require-config` fails before initialization if there is no explicit, shared or local file. A global file alone does not meet that requirement.
-- Unknown config keys, unknown `--skip` names and explicit push destinations that disagree with the upstream produce warnings. An active destination mismatch that the built-in push does not replace blocks a mutating run. Select `--push-policy fail` to use the upstream for a saved `push` step. Check saved scripts with `--doctor` before a build. Only use configuration and executable scripts you trust.
+- Unknown config keys and unknown `--skip` names produce warnings. An active, unreplaced step named `push` that directly names a different literal branch on the upstream remote stops before any mutation. Correct that branch or use `{"name":"push","builtin":"push"}`. Custom destinations and compound commands produce warnings so you can review their targets. Only use configuration and executable scripts you trust.
 
 ### Config layering (like git config)
 
@@ -281,18 +297,17 @@ The `pipeline` array defines every step of the workflow. Each entry is a command
 }
 ```
 
-**Where a push goes.** A push lands on the branch's *upstream*, by its name on the remote —
-the same branch `git pull` follows. For `main` tracking `origin/main` that is `main`; for a
-release worktree checked out as `rel-1` from `origin/main` it is still `main`
-(`{{ push_refspec }}` is `HEAD:main`), not a new remote `rel-1`. The preflight line names it:
-`[preflight] rel-1 -> origin/main`. A branch with no upstream pushes its own name to the
-default remote. Use `--skip pull` if the branch has no configured pull source. The same rule is applied to a bare `git push` inside any pipeline step: while
-the pipeline runs, git sees `push.default=upstream` through `GIT_CONFIG_*` environment
-variables, so nothing is written to your git config.
+**Where a push goes.** The built-in push follows the tracked remote branch. For a release worktree named `rel-1` tracking `origin/main`, the preflight line reads `[preflight] rel-1 -> origin/main` and `{{ push_refspec }}` is `HEAD:main`. Without an upstream, the default target is the local branch name on the default remote. Use `--skip pull` for an existing branch with no configured pull source.
+
+In a checkout with an upstream, auto-push sets `push.default=upstream` in the pipeline environment only. Git still honors explicit refspecs and configured push remotes inside custom commands. A sibling step such as the following runs in that repository and leaves the main branch's push status alone.
+
+```json
+{ "name": "publish-library", "run": "cd ../lib && git add -A && git commit -m 'Update library' && git push" }
+```
 
 ### Execution modes
 
-**Built-in mode** (`builtin` field) runs `stash`, `restore` or `push` with the safety and recovery rules above. Choose exactly one of `builtin`, `run`, or `command` for a step.
+**Built-in mode** (`builtin` field) runs `stash`, `stash_untracked`, `restore` or `push` with the safety and recovery rules above. Choose exactly one of `builtin`, `run`, or `command` for a step.
 
 **Shell mode** (`run` field) — command passed to `sh -c`. Good for simple commands:
 
@@ -316,7 +331,7 @@ variables, so nothing is written to your git config.
 | Field | Type | Description |
 |---|---|---|
 | `name` | string | Unique identifier (used by `--skip`) |
-| `builtin` | string | Engine operation, one of `stash`, `restore`, `push` |
+| `builtin` | string | Engine operation, one of `stash`, `stash_untracked`, `restore`, `push` |
 | `run` | string | Shell command (mutually exclusive with `command`) |
 | `command` | string | Program to execute directly (mutually exclusive with `run`) |
 | `args` | string[] | Arguments for `command` mode |
@@ -325,7 +340,7 @@ variables, so nothing is written to your git config.
 | `capture_after` | array | Run additional commands post-success to capture variables |
 | `capture_mode` | string | What to capture: `"stdout"` (default), `"stderr"`, `"both"` |
 | `on_error` | string | Shell command to run if the main command fails |
-| `on_error_action` | string | Default `fail` keeps the step failed. Set `continue` to accept a successful recovery. Push recovery must also verify delivery. |
+| `on_error_action` | string | `continue` accepts a successful handler. A plain upstream retry can recover by verified delivery unless set to `fail`. |
 | `confirm` | string | Prompt for confirmation before running |
 | `interactive` | bool | Give the command full TTY access (disables capture) |
 
@@ -470,7 +485,7 @@ Each step is a built-in operation, a shell command or an argv command. Use `--sk
 |---|---|
 | `--skip <name>` | Skip a pipeline command by name (repeatable) |
 | `--var <key>=<value>` | Override or add a template variable (repeatable) |
-| `-m <message>` | Use a manual commit message (auto-skips generate) |
+| `-m <message>` | Use a manual message and skip commit-message generation |
 | `--fallback-message <template>` | Supply a deterministic fallback on generation failure |
 | `--message-template <template>` | Render a message and skip AI |
 | `--generate-timeout-secs <n>` | Set the generation deadline |
@@ -478,9 +493,10 @@ Each step is a built-in operation, a shell command or an argv command. Use `--sk
 | `--completion-hook <executable>` | Notify a program with the result path |
 | `--verify-pushed` | Require evidence of remote containment |
 | `--resume` | Retry only the recorded existing commit |
-| `--push-policy fail\|rebase` | Select the built-in push for a saved pipeline |
+| `--push-policy fail\|rebase` | Choose how a built-in or plain upstream push handles races |
 | `--expected-base <sha>` | Require the build base and stop on incoming changes |
 | `--path <pathspec>`, `--exclude <pattern>` | Repeat to restrict staged and committed paths |
+| `--allow-sensitive` | Allow new credential files for this invocation, including in the AI diff |
 | `--allow-no-changes`, `--require-changes` | Allow an empty selection or require a new commit |
 | `--doctor` | Inspect local readiness without running providers or checks |
 | `--config <path>`, `--require-config` | Select an explicit config or prevent auto-init |

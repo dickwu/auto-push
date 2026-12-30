@@ -8,6 +8,7 @@ mod pipeline;
 mod preflight;
 mod process;
 mod push;
+mod push_step;
 mod report;
 mod sanitize;
 mod scan;
@@ -67,7 +68,7 @@ struct Cli {
     #[arg(long, conflicts_with_all=["dry_run","show_config","doctor","smart_init","no_push","message","message_template","skip","path"])]
     resume: bool,
 
-    /// Select the built-in push operation for a saved push step
+    /// Select retry behavior for the built-in or a plain upstream push step
     #[arg(long, value_enum)]
     push_policy: Option<config::PushPolicy>,
 
@@ -87,6 +88,10 @@ struct Cli {
     /// Exclude matching paths (repeatable)
     #[arg(long, value_name = "PATTERN", allow_hyphen_values = true)]
     exclude: Vec<String>,
+
+    /// Allow newly added credential files for this run (they may be sent to AI)
+    #[arg(long, visible_alias = "allow-sensitive-files")]
+    allow_sensitive: bool,
 
     /// Skip generation and commit when nothing selected changed, still run push
     #[arg(
@@ -336,6 +341,7 @@ fn apply_overrides(cli: &mut Cli, config: &mut config::AppConfig) -> Result<cont
     }
     let mut cli_flags = context::CliFlags {
         stage_all: cli.stage_all,
+        require_changes: cli.require_changes,
         no_push: cli.no_push,
         no_pull: cli.no_pull,
         no_stash: cli.no_stash,
@@ -487,7 +493,8 @@ impl Run {
             }
             vars::validate_var_registry(commands, &known)?;
         }
-        let mut selection = paths::Selection::new(&config.include, &config.exclude)?;
+        let mut selection =
+            paths::Selection::new(&config.include, &config.exclude, cli.allow_sensitive)?;
         if let Some(path) = &self.output {
             selection.exclude_output(&root, path)?;
         }
@@ -499,12 +506,14 @@ impl Run {
                 "[config] Using in-memory defaults. A normal run would create .auto-push.json"
             );
         }
-        if doctor::warn_push_targets(&config, &target, &vars, &cli_flags.skip)
-            && !read_only
-            && !cli.resume
-        {
+        let planned = if cli.resume {
+            Vec::new()
+        } else {
+            push_step::prepare(commands, &config, &target, &vars)
+        };
+        if doctor::warn_push_targets(&config, &target, &planned, &cli_flags.skip) && !read_only {
             bail!(
-                "an explicit push destination differs from upstream; refusing to create a stray branch"
+                "an explicit push destination differs from upstream; use builtin push or correct the saved branch name"
             );
         }
         if cli.show_config {
@@ -529,8 +538,10 @@ impl Run {
                 }
             }
         } else {
-            if !cli.resume {
-                pipeline::validate_run(&config, &cli_flags.skip, cli.require_changes)?;
+            let pushes = cli.resume || pipeline::validate_run(&config, &cli_flags, &planned)?;
+            self.phase = "preflight";
+            if pushes || config.expected_base.is_some() {
+                push::validate_destination(&target)?;
             }
             self.acquire_lock(&git_dir)?;
             worktree::warn_stashes()?;
@@ -573,16 +584,7 @@ impl Run {
             report: &mut self.report,
             recovery_path: &recovery_path,
         }
-        .run(commands)?;
-        if !read_only && cli.require_changes && !self.report.commit_created {
-            self.report.fail("commit", "no_commit");
-            bail!("no commit was created");
-        }
-        if !read_only && config.verify_pushed && self.report.remote_contains != Some(true) {
-            self.report.fail("push", "verification_failed");
-            bail!("no verified push was recorded");
-        }
-        Ok(())
+        .run(&planned)
     }
 
     fn resume(&mut self, path: &Path, target: &git::Upstream, base: Option<&str>) -> Result<()> {

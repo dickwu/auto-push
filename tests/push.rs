@@ -378,3 +378,112 @@ fn a_saved_pipeline_can_rebase_a_linear_sequence_created_by_this_run() {
     assert_eq!(ws.result()["commit_message"], "second commit");
     assert_eq!(ws.result()["commit_sha"], ws.head());
 }
+
+#[test]
+fn multiple_push_urls_are_rejected_before_stash_or_commit() {
+    let ws = release();
+    let before = ws.head();
+    ws.git(&[
+        "remote",
+        "set-url",
+        "--add",
+        "--push",
+        "origin",
+        "../remote.git",
+    ]);
+    ws.git(&[
+        "remote",
+        "set-url",
+        "--add",
+        "--push",
+        "origin",
+        "../second.git",
+    ]);
+    let out = ws.run(&[], false);
+    assert!(combined_output(&out).contains("one push URL"));
+    assert_eq!(ws.head(), before);
+    assert_eq!(ws.git(&["status", "--porcelain"]), " M base.txt");
+    assert!(!ws.root.path().join("ai-ran").exists());
+    assert!(ws.result()["steps"].as_array().unwrap().is_empty());
+    assert!(!ws.repo().join(".git/auto-push-resume.json").exists());
+}
+
+#[test]
+fn expected_base_and_verification_fetches_retry_transient_errors() {
+    let ws = release();
+    let base = ws.head();
+    ws.hook(false, "post-commit", "touch ../committed");
+    let out = ws
+        .with_git_wrapper(
+            r#"if [ "$1" = fetch ]; then
+  if [ -f ../pushed ]; then phase=verify
+  elif [ -f ../committed ]; then phase=prepush
+  else phase=base
+  fi
+  echo "$phase" >> ../fetch-log
+  if [ ! -e "../failed-$phase" ]; then
+    touch "../failed-$phase"
+    echo 'fatal: connection reset by peer' >&2
+    exit 128
+  fi
+fi
+if [ "$1" = push ]; then echo one >> ../pushed; fi"#,
+        )
+        .args(["--expected-base", &base, "--verify-pushed", "--result-file"])
+        .arg(ws.result_path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", combined_output(&out));
+    let log = fs::read_to_string(ws.root.path().join("fetch-log")).unwrap();
+    assert!(
+        log.starts_with("base\nbase\n") && log.ends_with("prepush\nprepush\nverify\nverify\n"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.root.path().join("pushed")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(ws.result()["verification"], "exact");
+    assert_eq!(ws.head(), ws.remote_head());
+}
+
+#[test]
+fn verification_fetches_are_bounded_and_do_not_retry_auth_or_repeat_the_push() {
+    for (message, count) in [
+        ("Authentication failed", 1),
+        ("connection reset by peer", 3),
+    ] {
+        let ws = release();
+        let out = ws
+            .with_git_wrapper(&format!(
+                r#"
+if [ "$1" = push ]; then echo push >> ../sent; fi
+if [ "$1" = fetch ] && [ -f ../sent ]; then
+  echo fetch >> ../fetches
+  echo 'fatal: {message} https://u:PRIVATE@host/path' >&2
+  exit 128
+fi"#
+            ))
+            .args(["--verify-pushed", "--result-file"])
+            .arg(ws.result_path())
+            .output()
+            .unwrap();
+        let text = combined_output(&out);
+        assert!(!out.status.success() && !text.contains("PRIVATE"), "{text}");
+        assert_eq!(ws.result()["error_code"], "verification_failed");
+        assert_eq!(
+            fs::read_to_string(ws.root.path().join("sent")).unwrap(),
+            "push\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.root.path().join("fetches"))
+                .unwrap()
+                .lines()
+                .count(),
+            count
+        );
+        assert_eq!(ws.head(), ws.remote_head());
+        ws.run(&["--resume"], true);
+        assert_eq!(ws.remote_commit_count(), 2);
+    }
+}

@@ -477,6 +477,9 @@ pub fn convert_to_pipeline_commands(
             // Core safety operations are owned by the engine. The AI can
             // propose checks, but cannot choose a stash to pop or push target.
             let builtin = match step.kind {
+                StepKind::Stash if run.as_deref() == Some("git stash --include-untracked") => {
+                    Some(crate::config::Builtin::StashUntracked)
+                }
                 StepKind::Stash => Some(crate::config::Builtin::Stash),
                 StepKind::Unstash => Some(crate::config::Builtin::Restore),
                 StepKind::Push => Some(crate::config::Builtin::Push),
@@ -1364,6 +1367,17 @@ RESPONSE
         let stash_cmd = commands.iter().find(|c| c.name == "stash").unwrap();
         assert!(stash_cmd.capture.is_none());
         assert!(stash_cmd.capture_after.is_none());
+    }
+
+    #[test]
+    fn smart_default_keeps_untracked_stash_semantics() {
+        let provider = ProviderConfig::Preset("claude".into());
+        let pipeline = convert_to_pipeline_commands(&core_step_defaults(), &provider);
+        assert_eq!(
+            pipeline[0].builtin,
+            Some(crate::config::Builtin::StashUntracked)
+        );
+        assert_eq!(pipeline[2].builtin, Some(crate::config::Builtin::Restore));
     }
 
     #[test]

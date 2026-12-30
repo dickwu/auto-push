@@ -1,0 +1,63 @@
+{
+  "pipeline": [
+    {
+      "name": "stash",
+      "run": "git stash push -m 'auto-push auto-stash' || true",
+      "description": "Stash uncommitted changes"
+    },
+    {
+      "name": "pull",
+      "run": "git pull",
+      "description": "Pull latest changes"
+    },
+    {
+      "name": "unstash",
+      "run": "git stash pop || true",
+      "description": "Restore stashed changes"
+    },
+    {
+      "name": "stage",
+      "run": "git add -A",
+      "description": "Stage all changes"
+    },
+    {
+      "name": "generate",
+      "command": "claude",
+      "args": [
+        "-p",
+        "Write a one-line release note for this update, written for the end user of the desktop app.\n\nStrict rules:\n- Output EXACTLY ONE line. No line breaks, no bullets, no markdown, no code blocks.\n- Do NOT use conventional-commits prefixes like 'feat:', 'fix:', 'chore:', 'ci:', 'refactor:'.\n- Write in formal but plain English. Describe what changed from the user's point of view (what they'll see / what now works).\n- Skip internal-only changes (lint config, build script tweaks, CI, dependency bumps) unless they directly affect the user; if the diff is ONLY internal/housekeeping, output: 'Internal maintenance and stability improvements.'\n- Keep it under 140 characters.\n- Do not mention the version number.\n\nDiff:\n{{ diff }}",
+        "--system-prompt",
+        "You are a release-notes writer for a dental clinic staff desktop app (Greenwoods Staff Hub). Your audience is clinic staff, not developers. Output only the requested one-line note with no preamble, no quotes, no explanation.",
+        "--output-format",
+        "text",
+        "--no-session-persistence",
+        "--tools",
+        ""
+      ],
+      "capture": "commit_message",
+      "description": "Generate commit message with AI"
+    },
+    {
+      "name": "commit",
+      "command": "git",
+      "args": ["commit", "-m", "{{ commit_message }}"],
+      "description": "Create commit",
+      "capture_after": [
+        {
+          "name": "commit_hash",
+          "run": "git rev-parse --short HEAD"
+        },
+        {
+          "name": "commit_summary",
+          "run": "git log -1 --format=%s"
+        }
+      ]
+    },
+    {
+      "name": "push",
+      "run": "git push",
+      "description": "Push to remote",
+      "on_error": "sleep 2 && git push origin {{ branch }}"
+    }
+  ]
+}

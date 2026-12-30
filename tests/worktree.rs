@@ -76,7 +76,13 @@ fn apply_conflict_keeps_own_stash_and_never_stages_commits_or_pushes() {
     let oid = ws.git(&["rev-parse", "refs/stash"]);
     assert_eq!(ws.result()["retained_stash_oid"], oid);
     assert_eq!(ws.result()["failed_step"], "unstash");
-    assert!(combined_output(&out).contains(&format!("git stash apply --index {oid}")));
+    let text = combined_output(&out);
+    assert!(text.contains(&format!("git stash apply --index {oid}")));
+    assert!(text.contains(&format!("git stash apply {oid}")));
+    assert!(
+        text.contains("CONFLICT") && text.contains("base.txt"),
+        "{text}"
+    );
     assert_eq!(
         ws.git(&["show", &format!("{oid}:base.txt")]),
         "local version"
@@ -150,11 +156,13 @@ fn unmerged_index_from_a_custom_step_blocks_before_stage() {
 
 #[test]
 fn interrupt_during_pull_restores_changes_and_writes_result() {
-    for signal in ["-INT", "-TERM"] {
+    for signal in ["-INT", "-TERM", "-HUP"] {
         let ws = PipelineWorkspace::new();
         ws.write_default_pipeline_config("echo release");
         let mut config = ws.config();
-        config["pipeline"][1]["run"] = json!("touch ../pulling; sleep 45");
+        config["pipeline"][1]["run"] = json!(
+            "trap 'rm -f .git/index.lock; exit 1' TERM; touch .git/index.lock ../pulling; sleep 45"
+        );
         ws.write_config(&config);
         ws.write("base.txt", "keep me");
         let child = ws
@@ -251,4 +259,82 @@ fn lock_is_nonblocking_common_to_worktrees_and_released_on_process_death() {
     );
     assert_eq!(ws.remote_commit_count(), 2);
     assert_eq!(ws.last_remote_message().trim(), "after death");
+    assert!(
+        fs::read(ws.repo().join(".git/auto-push.lock"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn smart_stash(ws: &PipelineWorkspace) {
+    ws.write_default_pipeline_config("echo smart");
+    let mut config = ws.config();
+    config["pipeline"][0]["run"] = json!("git stash --include-untracked");
+    config["pipeline"][2]["run"] = json!("git stash pop");
+    ws.write_config(&config);
+}
+
+#[test]
+fn old_smart_init_never_pops_a_foreign_stash_and_still_hides_untracked_work() {
+    let ws = PipelineWorkspace::new();
+    smart_stash(&ws);
+    ws.write("base.txt", "old unrelated work");
+    ws.git(&["stash", "push", "-m", "private"]);
+    let old = ws.git(&["rev-parse", "refs/stash"]);
+    ws.run(&["--allow-no-changes"], true);
+    assert_eq!(ws.git(&["rev-parse", "refs/stash"]), old);
+    assert_eq!(ws.remote_commit_count(), 1);
+    ws.write("new.txt", "work to restore");
+    ws.insert_step("pull", json!({"name":"inspect","run":"test ! -e new.txt"}));
+    ws.run(&[], true);
+    assert_eq!(ws.git(&["show", "HEAD:new.txt"]), "work to restore");
+    assert_eq!(ws.git(&["rev-parse", "refs/stash"]), old);
+    assert_eq!(ws.git(&["show", "HEAD:base.txt"]), "base");
+    assert_eq!(
+        ws.config()["pipeline"][0]["run"],
+        "git stash --include-untracked"
+    );
+}
+
+#[test]
+fn warns_about_remaining_stash_pop_even_inside_handlers_and_argv() {
+    let ws = PipelineWorkspace::new();
+    for step in [
+        json!({"name":"custom","run":"true && git stash pop --index"}),
+        json!({"name":"custom","command":"git","args":["stash","pop"]}),
+        json!({"name":"custom","run":"true","on_error":"git stash pop"}),
+    ] {
+        ws.write_config(&json!({"pipeline":[step]}));
+        let out = ws.run_auto_push(&["--doctor"]);
+        let text = combined_output(&out);
+        assert!(
+            out.status.success() && text.contains("Warning") && text.contains("git stash pop"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn failing_post_stash_listing_still_identifies_and_recovers_owned_changes() {
+    let ws = PipelineWorkspace::new();
+    ws.write_default_pipeline_config("echo release");
+    ws.write("base.txt", "valuable edit");
+    let out = ws
+        .with_git_wrapper(
+            r#"if [ "$1" = stash ] && [ "$2" = list ] && [ -f ../saved ]; then
+  echo 'cannot list stashes' >&2
+  exit 1
+fi
+if [ "$1" = stash ] && [ "$2" = push ]; then touch ../saved; fi"#,
+        )
+        .arg("--result-file")
+        .arg(ws.result_path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", combined_output(&out));
+    let oid = ws.git(&["rev-parse", "refs/stash"]);
+    assert_eq!(ws.result()["retained_stash_oid"], oid);
+    assert!(combined_output(&out).contains(&format!("git stash apply {oid}")));
+    assert_eq!(ws.git(&["show", "refs/stash:base.txt"]), "valuable edit");
+    assert_eq!(ws.remote_commit_count(), 1);
 }

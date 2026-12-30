@@ -278,6 +278,7 @@ fn test_help_shows_new_flags() {
         "--expected-base",
         "--path",
         "--exclude",
+        "--allow-sensitive",
         "--allow-no-changes",
         "--require-changes",
         "--doctor",

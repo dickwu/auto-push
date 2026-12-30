@@ -92,7 +92,10 @@ impl Report {
     }
 
     pub fn record_head(&mut self, created: bool) -> Result<()> {
-        let sha = git::head()?;
+        self.record_sha(git::head()?, created)
+    }
+
+    pub fn record_sha(&mut self, sha: String, created: bool) -> Result<()> {
         if self
             .commit_sha
             .as_ref()
@@ -129,7 +132,10 @@ impl Report {
                 Some(timeout),
                 false,
             );
-            if !result.is_ok_and(|out| out.status.success()) {
+            if !result.as_ref().is_ok_and(|out| out.status.success()) {
+                if let Ok(output) = &result {
+                    crate::sanitize::print_failure(output);
+                }
                 eprintln!("[completion] Warning: notification failed or timed out");
             }
         }

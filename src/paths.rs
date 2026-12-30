@@ -11,6 +11,7 @@ use std::process::Command;
 pub struct Selection {
     pub specs: Vec<String>,
     restricted: bool,
+    allow_sensitive: bool,
 }
 
 pub fn standard_stage(step: &PipelineCommand) -> bool {
@@ -77,35 +78,29 @@ fn sensitive(path: &str) -> bool {
     ) {
         return false;
     }
-    // The repository scanner also hides source files such as auth.rs from
-    // AI fingerprints. Ordinary source files are valid commit inputs.
-    let source = matches!(
-        name.rsplit_once('.'),
-        Some((
-            "auth" | "credentials",
-            "ts" | "tsx"
-                | "js"
-                | "jsx"
-                | "rs"
-                | "py"
-                | "go"
-                | "php"
-                | "java"
-                | "rb"
-                | "swift"
-                | "dart"
-        ))
-    );
-    (crate::scan::is_secret_file(&name) && !source)
+    // Scanning for AI context is deliberately broader than this commit guard.
+    // Check the final extension so auth.test.ts and credentials.vue are source.
+    let credential_data = name.split_once('.').is_some_and(|(stem, _)| {
+        matches!(stem, "auth" | "credentials" | "secrets")
+            && matches!(
+                name.rsplit('.').next(),
+                Some("json" | "yaml" | "yml" | "toml" | "ini")
+            )
+    });
+    credential_data
+        || name.starts_with(".env")
         || matches!(
             name.as_str(),
-            "id_rsa"
+            ".npmrc"
+                | ".pypirc"
+                | "auth"
+                | "secrets"
+                | "id_rsa"
                 | "id_dsa"
                 | "id_ecdsa"
                 | "id_ed25519"
                 | "id_ed25519_sk"
                 | "id_ecdsa_sk"
-                | ".envrc"
                 | ".netrc"
                 | "_netrc"
                 | "credentials"
@@ -113,19 +108,27 @@ fn sensitive(path: &str) -> bool {
                 | ".htpasswd"
                 | "service-account.json"
                 | "application_default_credentials.json"
-                | "secrets.json"
-                | "secrets.yml"
-                | "secrets.yaml"
         )
-        || [".p12", ".pfx", ".ppk", ".p8", ".jks", ".keystore"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+        || [
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".ppk",
+            ".p8",
+            ".jks",
+            ".keystore",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 fn reject_sensitive(paths: impl IntoIterator<Item = String>) -> Result<()> {
     for path in paths {
         if sensitive(&path) {
-            bail!("refusing to add sensitive file {path:?}");
+            bail!(
+                "refusing to add sensitive file {path:?}; review it before using --allow-sensitive"
+            );
         }
     }
     Ok(())
@@ -135,15 +138,14 @@ fn marker(line: &[u8]) -> bool {
     let Some(content) = line.strip_prefix(b"+") else {
         return false;
     };
-    [b"<<<<<<<", b"=======", b">>>>>>>", b"|||||||"]
-        .iter()
-        .any(|prefix| {
-            content.starts_with(*prefix) && content.get(7).is_none_or(u8::is_ascii_whitespace)
-        })
+    // A separator alone is also an ordinary Markdown heading underline.
+    [b"<<<<<<<", b">>>>>>>", b"|||||||"].iter().any(|prefix| {
+        content.starts_with(*prefix) && content.get(7).is_none_or(u8::is_ascii_whitespace)
+    })
 }
 
 impl Selection {
-    pub fn new(include: &[String], exclude: &[String]) -> Result<Self> {
+    pub fn new(include: &[String], exclude: &[String], allow_sensitive: bool) -> Result<Self> {
         for pattern in include.iter().chain(exclude) {
             if pattern.is_empty()
                 || pattern.contains('\0')
@@ -157,6 +159,7 @@ impl Selection {
         specs.extend(exclude.iter().map(|p| format!(":(exclude){p}")));
         Ok(Self {
             restricted: !specs.is_empty(),
+            allow_sensitive,
             specs,
         })
     }
@@ -263,26 +266,28 @@ impl Selection {
     pub fn stage(&self) -> Result<()> {
         git::ensure_merged()?;
         let new = self.untracked()?;
-        reject_sensitive(new.iter().cloned())?;
-        self.guard_added()?;
-        if self.specs.is_empty() {
-            // Preserve the unrestricted Git operation and avoid exceeding
-            // the platform argv size on a large initial import.
-            git::run_git(&["add", "-A"])?;
-            return self.guard_added();
+        if !self.allow_sensitive {
+            reject_sensitive(new.iter().cloned())?;
         }
-        // Already staged deletions don't exist in the index or worktree.
-        // Only add paths that still differ from the index.
-        let mut pending = self.names(&["diff", "--no-renames", "--name-only", "-z"])?;
-        pending.extend(new);
-        if !pending.is_empty() {
-            let out = Command::new("git")
-                .args(["--literal-pathspecs", "add", "-A", "--"])
-                .args(pending)
-                .output()?;
-            if !out.status.success() {
-                bail!("git add failed ({})", out.status);
+        self.guard_added()?;
+        let mut cmd = Command::new("git");
+        if self.specs.is_empty() {
+            // Avoid exceeding argv limits on a large initial import.
+            cmd.args(["add", "-A"]);
+        } else {
+            // Already staged deletions have no index or worktree entry.
+            let mut pending = self.names(&["diff", "--no-renames", "--name-only", "-z"])?;
+            pending.extend(new);
+            if pending.is_empty() {
+                return Ok(());
             }
+            cmd.args(["--literal-pathspecs", "add", "-A", "--"])
+                .args(pending);
+        }
+        let out = crate::process::run(&mut cmd, None, false)?;
+        if !out.status.success() {
+            crate::sanitize::print_failure(&out);
+            bail!("git add failed ({})", out.status);
         }
         self.guard_added()
     }
@@ -292,6 +297,9 @@ impl Selection {
     }
 
     fn guard_added(&self) -> Result<()> {
+        if self.allow_sensitive {
+            return Ok(());
+        }
         reject_sensitive(self.names(&[
             "diff",
             "--cached",
@@ -341,8 +349,10 @@ impl Selection {
             }
             cmd.args(["--only", "--"]).args(paths);
         }
-        let out = cmd.output().context("failed to start git commit")?;
+        let out =
+            crate::process::run(&mut cmd, None, false).context("failed to start git commit")?;
         if !out.status.success() {
+            crate::sanitize::print_failure(&out);
             bail!(
                 "git commit failed ({}); check staged changes, signing and commit hooks",
                 out.status
@@ -366,6 +376,13 @@ mod tests {
             "test/private.pem",
             "id_ed25519",
             "key.p12",
+            "auth",
+            "auth.toml",
+            "auth.production.yaml",
+            "credentials.ini",
+            "id_rsa",
+            "key.p8",
+            "app.key",
             ".npmrc",
         ] {
             assert!(sensitive(name), "{name}");
@@ -376,6 +393,11 @@ mod tests {
             ".env.template",
             "index.js",
             "keys.txt",
+            "auth.test.ts",
+            "auth.service.ts",
+            "auth.vue",
+            "auth.md",
+            "credentials.module.css",
         ] {
             assert!(!sensitive(name), "{name}");
         }
@@ -383,17 +405,13 @@ mod tests {
 
     #[test]
     fn markers_must_be_on_added_lines() {
-        for line in [
-            "+<<<<<<< HEAD",
-            "+=======",
-            "+>>>>>>> theirs",
-            "+||||||| base",
-        ] {
+        for line in ["+<<<<<<< HEAD", "+>>>>>>> theirs", "+||||||| base"] {
             assert!(marker(line.as_bytes()));
         }
         for line in [
             " <<<<<<< HEAD",
             "-=======",
+            "+=======",
             "+some =======",
             "+++ b/file",
             "+=========",
@@ -405,7 +423,7 @@ mod tests {
     #[test]
     fn rejects_paths_outside_repository() {
         for path in ["", "../file", "/etc/file"] {
-            assert!(Selection::new(&[path.to_string()], &[]).is_err());
+            assert!(Selection::new(&[path.to_string()], &[], false).is_err());
         }
     }
 }

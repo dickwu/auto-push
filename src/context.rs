@@ -23,6 +23,7 @@ pub struct PreflightResult {
 
 #[derive(Clone, Default)]
 pub struct CliFlags {
+    pub require_changes: bool,
     #[allow(dead_code)]
     pub stage_all: bool,
     pub no_push: bool,
@@ -107,6 +108,7 @@ mod tests {
 
     fn dummy_cli() -> CliFlags {
         CliFlags {
+            require_changes: false,
             stage_all: true,
             no_push: false,
             no_pull: false,

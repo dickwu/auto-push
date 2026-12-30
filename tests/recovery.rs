@@ -426,3 +426,116 @@ fn explicit_result_is_also_published_on_early_help_and_version_exits() {
         assert_eq!(report["steps"], json!([]));
     }
 }
+
+#[test]
+fn failed_checks_pull_and_commit_hooks_show_both_redacted_streams() {
+    for step in ["tests", "lint", "pull", "commit", "push"] {
+        let ws = prepared();
+        let failure = "echo 'detailed stdout token=TOPSECRET'; echo 'first line' >&2; echo 'decisive error: https://user:PRIVATE@host/dir' >&2; exit 23";
+        match step {
+            "commit" => {
+                ws.hook(false, "pre-commit", failure);
+            }
+            "push" => {
+                ws.hook(false, "pre-push", failure);
+            }
+            "pull" => {
+                let mut config = ws.config();
+                config["pipeline"][1]["run"] = json!(failure);
+                ws.write_config(&config);
+            }
+            _ => ws.insert_step(
+                "stage",
+                json!({"name":step,"run":failure,"capture":"diagnostic"}),
+            ),
+        }
+        let out = ws.run(&[], false);
+        let text = combined_output(&out);
+        assert!(
+            text.contains("detailed stdout")
+                && text.contains("first line")
+                && text.contains("decisive error"),
+            "{step}: {text}"
+        );
+        assert!(
+            !text.contains("TOPSECRET") && !text.contains("PRIVATE"),
+            "{step}: {text}"
+        );
+        assert!(!ws.result().to_string().contains("decisive error"));
+        assert_eq!(ws.result()["failed_step"], step);
+    }
+}
+
+#[test]
+fn first_commit_can_be_created_and_verified_against_an_empty_origin() {
+    let dir = tempdir();
+    let repo = dir.path().join("new");
+    git_in(dir.path(), &["init", "--bare", "-b", "main", "empty.git"]);
+    git_in(dir.path(), &["init", "-b", "main", "new"]);
+    git_in(&repo, &["config", "user.name", "Test"]);
+    git_in(&repo, &["config", "user.email", "test@example.com"]);
+    git_in(&repo, &["remote", "add", "origin", "../empty.git"]);
+    fs::write(repo.join(".auto-push.json"), "{}").unwrap();
+    fs::write(repo.join("file.txt"), "first").unwrap();
+    let out = auto_push_bin()
+        .current_dir(&repo)
+        .args(["-m", "first", "--require-changes", "--verify-pushed"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", combined_output(&out));
+    assert_eq!(
+        git_in(&dir.path().join("empty.git"), &["show", "main:file.txt"]),
+        "first"
+    );
+    assert_eq!(git_in(&repo, &["rev-list", "--count", "HEAD"]).trim(), "1");
+}
+
+#[test]
+fn noninteractive_pipeline_disables_git_and_ssh_prompts_and_preserves_ssh_options() {
+    let ws = prepared();
+    ws.write_config(&json!({"pipeline":[{"name":"inspect","run":r#"test "$GIT_TERMINAL_PROMPT" = 0 && echo "$GIT_SSH_COMMAND" > ../ssh-command"#}]}));
+    for explicit in [false, true] {
+        let mut cmd = ws.command();
+        cmd.env_remove("GIT_TERMINAL_PROMPT")
+            .env_remove("GIT_SSH")
+            .env_remove("GIT_SSH_COMMAND");
+        if explicit {
+            cmd.env("GIT_SSH_COMMAND", "ssh -i /example/key");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", combined_output(&out));
+        let ssh = fs::read_to_string(ws.root.path().join("ssh-command")).unwrap();
+        assert!(ssh.contains("BatchMode=yes"), "{ssh}");
+        if explicit {
+            assert!(ssh.contains("-i /example/key"));
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_steps_can_use_terminal_input_without_forcing_batch_mode() {
+    let ws = prepared();
+    ws.write_config(&json!({"pipeline":[{"name":"check-tty","run":
+        r#"test -t 0 && test -z "${GIT_TERMINAL_PROMPT+x}" && touch ../foreground"#}]}));
+    // Use a private pseudo-terminal. No real prompt, key, or SSH endpoint.
+    let mut terminal = isolated("script");
+    terminal
+        .current_dir(ws.repo())
+        .env("HOME", ws.home())
+        .env("TMPDIR", ws.root.path())
+        .env("SHELL", "/bin/sh")
+        .env_remove("GIT_TERMINAL_PROMPT");
+    #[cfg(target_os = "macos")]
+    terminal.args(["-q", "../transcript", env!("CARGO_BIN_EXE_auto-push")]);
+    #[cfg(target_os = "linux")]
+    terminal
+        .env("AUTO_PUSH_BIN", env!("CARGO_BIN_EXE_auto-push"))
+        .args(["-qec", r#"exec "$AUTO_PUSH_BIN""#, "../transcript"]);
+    let out = terminal.output().unwrap();
+    assert!(
+        out.status.success() && ws.root.path().join("foreground").exists(),
+        "{}",
+        combined_output(&out)
+    );
+}
