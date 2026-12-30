@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use globset::GlobBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -11,7 +11,17 @@ const CONFIG_FILE: &str = ".auto-push.json";
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
+    pub safe_stash: bool,
+    pub push_policy: Option<PushPolicy>,
+    pub verify_pushed: bool,
+    pub expected_base: Option<String>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub allow_no_changes: bool,
+    pub result_file: Option<PathBuf>,
+    pub completion_hook: Option<CompletionHook>,
     #[serde(default)]
     pub generate: GenerateConfig,
     #[serde(default)]
@@ -28,6 +38,8 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerateConfig {
+    pub fallback_message: Option<String>,
+    pub message_template: Option<String>,
     #[serde(default)]
     pub provider: Option<ProviderConfig>,
     #[serde(default)]
@@ -52,7 +64,6 @@ pub enum ProviderConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CustomProvider {
     pub command: String,
     pub args: Vec<String>,
@@ -63,7 +74,6 @@ pub struct CustomProvider {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CommitStyle {
     #[serde(default = "default_format")]
     pub format: String,
@@ -76,7 +86,6 @@ pub struct CommitStyle {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CustomPrompts {
     pub simple: Option<String>,
     pub detailed: Option<String>,
@@ -85,8 +94,49 @@ pub struct CustomPrompts {
     pub conflict_resolve: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PushPolicy {
+    Fail,
+    Rebase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Builtin {
+    Stash,
+    #[serde(alias = "unstash")]
+    Restore,
+    Push,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnErrorAction {
+    Fail,
+    #[serde(alias = "recover", alias = "success")]
+    Continue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionHook {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_hook_timeout() -> u64 {
+    10
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineCommand {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<Builtin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_error_action: Option<OnErrorAction>,
     pub name: String,
     /// Shell mode: template string passed to sh -c
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,6 +214,8 @@ impl Default for GenerateConfig {
     fn default() -> Self {
         Self {
             provider: None,
+            fallback_message: None,
+            message_template: None,
             commit_style: CommitStyle::default(),
             prompts: CustomPrompts::default(),
             max_diff_bytes: default_max_diff_bytes(),
@@ -188,6 +240,15 @@ impl Default for CommitStyle {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            safe_stash: true,
+            push_policy: None,
+            verify_pushed: false,
+            expected_base: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            allow_no_changes: false,
+            result_file: None,
+            completion_hook: None,
             generate: GenerateConfig::default(),
             vars: HashMap::new(),
             pipeline: None,
@@ -234,69 +295,220 @@ fn dirs_or_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Load, merge, and return the final AppConfig for the given repo and branch.
-/// If no repo-level config exists, auto-init one with smart defaults.
-pub fn load(repo_root: &Path, branch: &str) -> Result<AppConfig> {
-    let repo_path = config_path(repo_root);
+/// Discovery never writes or runs a provider. Validate overrides and acquire
+/// the worktree lock before persisting the proposed default pipeline.
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    pub sources: Vec<PathBuf>,
+    pub needs_init: bool,
+}
 
-    // Auto-init if repo config doesn't exist
-    if !repo_path.exists() {
-        auto_init_heuristic(repo_root)?;
+pub fn load(
+    root: &Path,
+    branch: &str,
+    explicit: Option<&Path>,
+    require: bool,
+) -> Result<LoadedConfig> {
+    load_layers(root, branch, explicit, require, &global_config_path())
+}
+
+fn load_layers(
+    root: &Path,
+    branch: &str,
+    explicit: Option<&Path>,
+    require: bool,
+    global: &Path,
+) -> Result<LoadedConfig> {
+    let mut sources = Vec::new();
+    if global.try_exists()? {
+        sources.push(global.to_owned());
+    }
+    let mut needs_init = true;
+    if let Some(path) = explicit {
+        sources.push(path.to_owned());
+        needs_init = false;
+    } else {
+        for path in [root.join(".auto-push.shared.json"), config_path(root)] {
+            if path.try_exists()? {
+                sources.push(path);
+                needs_init = false;
+            }
+        }
+    }
+    if require && needs_init {
+        bail!("--require-config: no repository, shared, or explicit config found");
     }
 
-    // Start with built-in defaults as the base
-    let mut merged =
-        serde_json::to_value(AppConfig::default()).context("failed to serialize default config")?;
-
-    // Layer 1: global config
-    let global_path = global_config_path();
-    if global_path.exists() {
-        let content = std::fs::read_to_string(&global_path)
-            .with_context(|| format!("failed to read {}", global_path.display()))?;
-        let global_val: serde_json::Value = serde_json::from_str(&content)
-            .with_context(|| format!("failed to parse {}", global_path.display()))?;
-        deep_merge(&mut merged, &global_val);
+    let mut merged = serde_json::to_value(AppConfig::default())?;
+    for path in &sources {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let mut value: serde_json::Value = serde_json::from_str(&content)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        if !value.is_object() {
+            bail!("{} must contain a JSON object", path.display());
+        }
+        normalize_keys(&mut value, &path.display().to_string())?;
+        deep_merge(&mut merged, &value);
     }
-
-    // Layer 2: repo config
-    if repo_path.exists() {
-        let content = std::fs::read_to_string(&repo_path)
-            .with_context(|| format!("failed to read {}", repo_path.display()))?;
-        let repo_val: serde_json::Value = serde_json::from_str(&content)
-            .with_context(|| format!("failed to parse {}", repo_path.display()))?;
-        deep_merge(&mut merged, &repo_val);
-    }
-
-    // Layer 3: branch overrides
     apply_branch_overrides(&mut merged, branch)?;
-
-    // Remove the branches key before deserializing (it's metadata, not config)
     if let Some(obj) = merged.as_object_mut() {
         obj.remove("branches");
     }
-
     let mut config: AppConfig =
         serde_json::from_value(merged).context("failed to deserialize merged config")?;
-
-    // Migrate legacy pre_push/after_push to pipeline if no pipeline is set
-    if config.pipeline.is_none() && (!config.pre_push.is_empty() || !config.after_push.is_empty()) {
-        let migrated = migrate_to_pipeline(&config)?;
-        config = AppConfig {
-            pipeline: Some(migrated),
-            ..config
-        };
+    if config.pipeline.is_none() {
+        let mut pipeline = migrate_to_pipeline(&config)?;
+        if needs_init {
+            if config.generate.provider.is_none() {
+                let generate = GenerateConfig {
+                    provider: detect_provider_for_smart_init(),
+                    ..config.generate.clone()
+                };
+                if let Some(step) = pipeline.iter_mut().find(|s| s.name == "generate") {
+                    *step = build_generate_command(&generate)?;
+                }
+            }
+            pipeline.splice(3..3, detect_project_commands(root));
+        }
+        config.pipeline = Some(pipeline);
     }
-
-    // Validate variable registry (catches duplicates, forward refs, collisions)
-    if let Some(ref pipeline) = config.pipeline {
-        crate::vars::validate_var_registry(pipeline, &config.vars)?;
+    if config.safe_stash
+        && let Some(steps) = config.pipeline.as_mut()
+    {
+        upgrade_legacy_stash(steps);
     }
-    // Also validate legacy pre_push/after_push if no pipeline
-    if config.pipeline.is_none() && !config.pre_push.is_empty() {
-        crate::vars::validate_var_registry(&config.pre_push, &config.vars)?;
-    }
+    Ok(LoadedConfig {
+        config,
+        sources,
+        needs_init,
+    })
+}
 
-    Ok(config)
+fn warn_unknown(value: &serde_json::Value, prefix: &str, known: &[&str]) {
+    if let Some(obj) = value.as_object() {
+        for key in obj.keys() {
+            if !known.contains(&key.as_str()) {
+                eprintln!("[config] Warning: unknown config key {prefix}.{key}");
+            }
+        }
+    }
+}
+
+fn normalize_keys(value: &mut serde_json::Value, source: &str) -> Result<()> {
+    if let Some(obj) = value.as_object_mut() {
+        for key in ["message_template", "fallback_message"] {
+            if let Some(template) = obj.remove(key) {
+                let generate = obj
+                    .entry("generate")
+                    .or_insert_with(|| serde_json::json!({}));
+                let section = generate
+                    .as_object_mut()
+                    .context("generate must be an object")?;
+                section.entry(key).or_insert(template);
+            }
+        }
+    }
+    let defaults = serde_json::to_value(AppConfig::default())?;
+    for (actual, expected, suffix) in [
+        (&*value, &defaults, ""),
+        (&value["generate"], &defaults["generate"], ".generate"),
+        (
+            &value["generate"]["prompts"],
+            &defaults["generate"]["prompts"],
+            ".generate.prompts",
+        ),
+        (
+            &value["generate"]["commit_style"],
+            &defaults["generate"]["commit_style"],
+            ".generate.commit_style",
+        ),
+    ] {
+        if let Some(fields) = expected.as_object() {
+            warn_unknown(
+                actual,
+                &format!("{source}{suffix}"),
+                &fields.keys().map(String::as_str).collect::<Vec<_>>(),
+            );
+        }
+    }
+    warn_unknown(
+        &value["generate"]["provider"],
+        &format!("{source}.generate.provider"),
+        &["command", "args", "model", "description"],
+    );
+    warn_unknown(
+        &value["completion_hook"],
+        &format!("{source}.completion_hook"),
+        &["command", "args", "timeout_secs"],
+    );
+    for field in ["pipeline", "pre_push", "after_push"] {
+        if let Some(steps) = value[field].as_array() {
+            for (i, step) in steps.iter().enumerate() {
+                let prefix = format!("{source}.{field}[{i}]");
+                warn_unknown(
+                    step,
+                    &prefix,
+                    &[
+                        "name",
+                        "builtin",
+                        "run",
+                        "command",
+                        "args",
+                        "description",
+                        "on_error",
+                        "on_error_action",
+                        "confirm",
+                        "interactive",
+                        "capture",
+                        "capture_after",
+                        "capture_mode",
+                    ],
+                );
+                if let Some(entries) = step["capture_after"].as_array() {
+                    for entry in entries {
+                        warn_unknown(entry, &format!("{prefix}.capture_after"), &["name", "run"]);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(branches) = value.get_mut("branches").and_then(|v| v.as_object_mut()) {
+        for (pattern, branch) in branches {
+            if !branch.is_object() {
+                bail!("invalid branch override for {pattern}");
+            }
+            normalize_keys(branch, &format!("{source}.branches.{pattern}"))?;
+        }
+    }
+    Ok(())
+}
+
+// Match the exact shipped and documented pairs. Never guess from a substring
+// or replace half of a custom stash strategy.
+fn upgrade_legacy_stash(steps: &mut [PipelineCommand]) {
+    let mut pending = None;
+    for i in 0..steps.len() {
+        let step = &steps[i];
+        if step.builtin.is_some() || step.command.is_some() {
+            continue;
+        }
+        match step.run.as_deref() {
+            Some(
+                "git stash push -m 'auto-push auto-stash' || true"
+                | "git stash push -m 'auto-push' || true",
+            ) => pending = Some(i),
+            Some("git stash pop || true") => {
+                if let Some(owner) = pending.take() {
+                    steps[owner].run = None;
+                    steps[owner].builtin = Some(Builtin::Stash);
+                    steps[i].run = None;
+                    steps[i].builtin = Some(Builtin::Restore);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Deep merge `overlay` into `base`. Objects are recursively merged.
@@ -346,133 +558,20 @@ fn apply_branch_overrides(merged: &mut serde_json::Value, branch: &str) -> Resul
 // ---------------------------------------------------------------------------
 
 pub fn auto_init_heuristic(repo_root: &Path) -> Result<()> {
-    let path = config_path(repo_root);
-    let provider = detect_provider();
-    let project_commands = detect_project_commands(repo_root);
+    let mut config = AppConfig::default();
+    config.generate.provider = detect_provider_for_smart_init();
+    let mut pipeline = migrate_to_pipeline(&config)?;
+    pipeline.splice(3..3, detect_project_commands(repo_root));
+    write_initial_config(repo_root, &pipeline)
+}
 
-    let mut config = serde_json::Map::new();
-
-    // Build pipeline array
-    let mut pipeline = Vec::new();
-
-    // Stash + Pull + Unstash
-    pipeline.push(serde_json::json!({
-        "name": "stash",
-        "run": "git stash push -m 'auto-push auto-stash' || true",
-        "description": "Stash uncommitted changes"
-    }));
-    pipeline.push(serde_json::json!({
-        "name": "pull",
-        "run": "git pull",
-        "description": "Pull latest changes"
-    }));
-    pipeline.push(serde_json::json!({
-        "name": "unstash",
-        "run": "git stash pop || true",
-        "description": "Restore stashed changes"
-    }));
-
-    // Project-specific commands (tests, lint, fmt)
-    for cmd in &project_commands {
-        pipeline.push(serde_json::to_value(cmd).context("failed to serialize project command")?);
-    }
-
-    // Stage
-    pipeline.push(serde_json::json!({
-        "name": "stage",
-        "run": "git add -A",
-        "description": "Stage all changes"
-    }));
-
-    // Generate (provider-specific, argv mode)
-    if let Some(ref prov) = provider {
-        let gen_cmd = match prov.as_str() {
-            "claude" => serde_json::json!({
-                "name": "generate",
-                "command": "claude",
-                "args": [
-                    "-p",
-                    "Generate a commit message for this diff:\n\n{{ diff }}",
-                    "--system-prompt", "{{ system_prompt }}",
-                    "--output-format", "text",
-                    "--no-session-persistence",
-                    "--tools", ""
-                ],
-                "capture": "commit_message",
-                "description": "Generate commit message with AI"
-            }),
-            "codex" => serde_json::json!({
-                "name": "generate",
-                "command": "codex",
-                "args": [
-                    "exec", "--color", "never",
-                    "{{ system_prompt }}\n\nGenerate a commit message for this diff:\n\n{{ diff }}"
-                ],
-                "capture": "commit_message",
-                "description": "Generate commit message with AI"
-            }),
-            "ollama" => serde_json::json!({
-                "name": "generate",
-                "command": "ollama",
-                "args": [
-                    "run", "llama3",
-                    "{{ system_prompt }}\n\nGenerate a commit message for this diff:\n\n{{ diff }}"
-                ],
-                "capture": "commit_message",
-                "description": "Generate commit message with AI"
-            }),
-            _ => serde_json::json!({
-                "name": "generate",
-                "run": "echo 'No AI provider detected. Install claude, codex, or ollama.'",
-                "capture": "commit_message",
-                "description": "Generate commit message with AI (PLACEHOLDER)"
-            }),
-        };
-        pipeline.push(gen_cmd);
-        println!("[config] Auto-detected provider: {prov}");
-    } else {
-        eprintln!("[config] Warning: no AI CLI detected. Install claude, codex, or ollama.");
-        pipeline.push(serde_json::json!({
-            "name": "generate",
-            "run": "echo 'Configure an AI provider in .auto-push.json'",
-            "capture": "commit_message"
-        }));
-    }
-
-    // Commit
-    pipeline.push(serde_json::json!({
-        "name": "commit",
-        "run": "git commit -m '{{ commit_message }}'",
-        "description": "Create commit",
-        "capture_after": [
-            {"name": "commit_hash", "run": "git rev-parse --short HEAD"},
-            {"name": "commit_summary", "run": "git log -1 --format=%s"}
-        ]
-    }));
-
-    // Push
-    pipeline.push(serde_json::json!({
-        "name": "push",
-        "run": "git push {{ upstream_remote }} {{ push_refspec }}",
-        "description": "Push to remote",
-        "on_error": "sleep 2 && git pull {{ upstream_remote }} {{ upstream_branch }} && git push {{ upstream_remote }} {{ push_refspec }}"
-    }));
-
-    config.insert("pipeline".into(), serde_json::Value::Array(pipeline));
-
-    // Write config
-    let content =
-        serde_json::to_string_pretty(&config).context("failed to serialize auto-init config")?;
-    std::fs::write(&path, format!("{content}\n"))
-        .with_context(|| format!("failed to write {}", path.display()))?;
-
-    update_gitignore(repo_root);
-    println!("[config] Created {CONFIG_FILE}. Run `auto-push --show-config` to see full config.");
-
-    if provider.is_some() {
-        println!("[config] For a project-tailored pipeline, run: auto-push --smart-init");
-    }
-
+pub fn write_initial_config(root: &Path, pipeline: &[PipelineCommand]) -> Result<()> {
+    let path = config_path(root);
+    let value = serde_json::json!({"pipeline":pipeline});
+    let content = serde_json::to_string_pretty(&value)?;
+    crate::smart_init::atomic_write_config(&path, &format!("{content}\n"))?;
+    update_gitignore(root);
+    println!("[config] Created {CONFIG_FILE}. Run auto-push --show-config to see full config.");
     Ok(())
 }
 
@@ -489,13 +588,17 @@ fn detect_provider() -> Option<String> {
     None
 }
 
-fn command_exists(name: &str) -> bool {
-    std::process::Command::new(name)
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok()
+pub fn command_exists(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if name.contains('/') {
+        return executable(Path::new(name));
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| executable(&dir.join(name))))
 }
 
 fn detect_project_commands(repo_root: &Path) -> Vec<PipelineCommand> {
@@ -601,7 +704,7 @@ pub fn migrate_to_pipeline(config: &AppConfig) -> Result<Vec<PipelineCommand>> {
         // Stash
         PipelineCommand {
             name: "stash".into(),
-            run: Some("git stash push -m 'auto-push auto-stash' || true".into()),
+            builtin: Some(Builtin::Stash),
             description: Some("Stash uncommitted changes".into()),
             ..Default::default()
         },
@@ -615,7 +718,7 @@ pub fn migrate_to_pipeline(config: &AppConfig) -> Result<Vec<PipelineCommand>> {
         // Unstash
         PipelineCommand {
             name: "unstash".into(),
-            run: Some("git stash pop || true".into()),
+            builtin: Some(Builtin::Restore),
             description: Some("Restore stashed changes".into()),
             ..Default::default()
         },
@@ -666,12 +769,8 @@ pub fn migrate_to_pipeline(config: &AppConfig) -> Result<Vec<PipelineCommand>> {
     // Push
     pipeline.push(PipelineCommand {
         name: "push".into(),
-        run: Some("git push {{ upstream_remote }} {{ push_refspec }}".into()),
-        description: Some("Push to remote".into()),
-        on_error: Some(
-            "sleep 2 && git pull {{ upstream_remote }} {{ upstream_branch }} && git push {{ upstream_remote }} {{ push_refspec }}"
-                .into(),
-        ),
+        builtin: Some(Builtin::Push),
+        description: Some("Push to upstream".into()),
         ..Default::default()
     });
 
@@ -688,13 +787,14 @@ pub fn migrate_to_pipeline(config: &AppConfig) -> Result<Vec<PipelineCommand>> {
         pipeline.push(migrated);
     }
 
-    eprintln!("[config] Migrated pre_push/after_push to pipeline format.");
-    eprintln!("[config] Update your .auto-push.json to use \"pipeline\" directly.");
-
+    if !config.pre_push.is_empty() || !config.after_push.is_empty() {
+        eprintln!("[config] Migrated pre_push/after_push to pipeline format.");
+        eprintln!("[config] Update your .auto-push.json to use \"pipeline\" directly.");
+    }
     Ok(pipeline)
 }
 
-fn build_generate_command(gen_config: &GenerateConfig) -> Result<PipelineCommand> {
+pub fn build_generate_command(gen_config: &GenerateConfig) -> Result<PipelineCommand> {
     let provider = gen_config.provider.as_ref();
 
     let is_claude_default = provider.is_none();
@@ -736,7 +836,13 @@ fn build_generate_command(gen_config: &GenerateConfig) -> Result<PipelineCommand
                         .into(),
                 ],
             ),
-            Some(ProviderConfig::Custom(c)) => (c.command.clone(), c.args.clone()),
+            Some(ProviderConfig::Custom(c)) => (
+                c.command.clone(),
+                c.args
+                    .iter()
+                    .map(|a| a.replace("{{ prompt }}", "{{ diff }}"))
+                    .collect(),
+            ),
             Some(ProviderConfig::Preset(s)) => {
                 anyhow::bail!("Unknown provider preset: '{s}'");
             }
@@ -752,18 +858,6 @@ fn build_generate_command(gen_config: &GenerateConfig) -> Result<PipelineCommand
         description: Some("Generate commit message with AI".into()),
         ..Default::default()
     })
-}
-
-// ---------------------------------------------------------------------------
-// Show config
-// ---------------------------------------------------------------------------
-
-pub fn show_config(repo_root: &Path, branch: &str) -> Result<()> {
-    let config = load(repo_root, branch)?;
-    let json =
-        serde_json::to_string_pretty(&config).context("failed to serialize config for display")?;
-    println!("{json}");
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,7 +1188,9 @@ mod tests {
         let json = r#"{"pre_push": [{"name": "test", "run": "echo hi"}], "after_push": []}"#;
         std::fs::write(dir.path().join(CONFIG_FILE), json).unwrap();
 
-        let config = load(dir.path(), "main").unwrap();
+        let config = load_layers(dir.path(), "main", None, false, &dir.path().join("global"))
+            .unwrap()
+            .config;
         assert_eq!(config.pre_push.len(), 1);
         // Generate uses defaults; provider is None
         assert!(config.generate.provider.is_none());
@@ -1295,12 +1391,12 @@ mod tests {
     }
 
     #[test]
-    fn test_migrate_push_has_on_error() {
+    fn test_migrate_push_uses_builtin_recovery() {
         let json = r#"{"pre_push": []}"#;
         let config: AppConfig = serde_json::from_str(json).unwrap();
         let pipeline = migrate_to_pipeline(&config).unwrap();
         let push = pipeline.iter().find(|c| c.name == "push").unwrap();
-        assert!(push.on_error.is_some());
+        assert_eq!(push.builtin, Some(Builtin::Push));
     }
 
     #[test]
@@ -1321,7 +1417,9 @@ mod tests {
         let json = r#"{"pre_push": [{"name": "test", "run": "echo hi"}], "after_push": []}"#;
         std::fs::write(dir.path().join(CONFIG_FILE), json).unwrap();
 
-        let config = load(dir.path(), "main").unwrap();
+        let config = load_layers(dir.path(), "main", None, false, &dir.path().join("global"))
+            .unwrap()
+            .config;
         // Migration should have produced a pipeline
         assert!(config.pipeline.is_some());
         let pipeline = config.pipeline.unwrap();
@@ -1339,7 +1437,9 @@ mod tests {
         }"#;
         std::fs::write(dir.path().join(CONFIG_FILE), json).unwrap();
 
-        let config = load(dir.path(), "main").unwrap();
+        let config = load_layers(dir.path(), "main", None, false, &dir.path().join("global"))
+            .unwrap()
+            .config;
         // Should NOT have migrated; pipeline stays as-is
         let pipeline = config.pipeline.unwrap();
         assert_eq!(pipeline.len(), 1);

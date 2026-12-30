@@ -100,6 +100,71 @@ fn advance_shell_state(segment: &str, mut st: ShellState) -> ShellState {
     st
 }
 
+/// Best-effort inspection for diagnostics and direct Git steps. Never execute
+/// or expand a shell expression to identify its executable. Keep quoted
+/// arguments together so e.g. "echo 'a; git push ...'" isn't a push step.
+pub fn shell_commands(script: &str) -> Vec<Vec<String>> {
+    let mut commands = vec![];
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut comment = false;
+    for ch in script.chars().chain(std::iter::once('\n')) {
+        if comment && ch != '\n' {
+            continue;
+        }
+        comment = false;
+        if escaped {
+            word.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                word.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch == '#' && word.is_empty() {
+            comment = true;
+        } else if ch.is_whitespace() || matches!(ch, '|' | '&' | ';' | '(' | ')') {
+            if !word.is_empty() {
+                let prefix = word.contains('=')
+                    || matches!(
+                        word.as_str(),
+                        "env"
+                            | "command"
+                            | "exec"
+                            | "if"
+                            | "then"
+                            | "else"
+                            | "do"
+                            | "!"
+                            | "time"
+                            | "fi"
+                            | "done"
+                            | "{"
+                            | "}"
+                    );
+                if words.is_empty() && prefix {
+                    word.clear();
+                } else {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            if !words.is_empty() && !matches!(ch, ' ' | '\t' | '\r') {
+                commands.push(std::mem::take(&mut words));
+            }
+        } else {
+            word.push(ch);
+        }
+    }
+    commands
+}
+
 /// Normalize a value before shell interpolation: strip ANSI sequences and
 /// control chars (except newline/tab), trim, and truncate.
 fn normalize_value(raw: &str) -> String {
@@ -167,6 +232,20 @@ fn escape_for_context(value: &str, ctx: QuoteContext) -> String {
 /// newlines in a value can neither break the command nor inject one.
 /// Unresolved `{{ var }}` patterns are left as-is.
 pub fn render_shell(template: &str, vars: &HashMap<String, String>) -> String {
+    render_shell_inner(template, vars, false)
+}
+
+/// Custom commit scripts get the message in argv[1] of sh -c. Only the
+/// quoted positional reference goes into the shell program.
+pub fn render_commit_script(template: &str, vars: &HashMap<String, String>) -> String {
+    render_shell_inner(template, vars, true)
+}
+
+fn render_shell_inner(
+    template: &str,
+    vars: &HashMap<String, String>,
+    message_in_argv: bool,
+) -> String {
     let spans = scan_template_expressions(template);
     if spans.is_empty() {
         return template.to_string();
@@ -178,6 +257,17 @@ pub fn render_shell(template: &str, vars: &HashMap<String, String>) -> String {
         let literal = &template[last..start];
         state = advance_shell_state(literal, state);
         result.push_str(literal);
+        if message_in_argv && expr == "commit_message" {
+            result.push_str(match state.ctx {
+                QuoteContext::Unquoted => "\"$1\"",
+                QuoteContext::Single => "'\"$1\"'",
+                QuoteContext::Double => "$1",
+                QuoteContext::Comment => "",
+            });
+            state.at_word_start = false;
+            last = end;
+            continue;
+        }
         match resolve_expression(expr, vars) {
             Ok(val) => {
                 // A correctly escaped value never changes the quote/comment

@@ -70,9 +70,46 @@ pub fn clean_text(text: &str) -> String {
     normalize_control_chars(&strip_ansi_sequences(text))
 }
 
+/// Terminal diagnostics may contain a transport URL or a provider's
+/// credential label. Generation output is suppressed at the source.
+pub fn redact(text: &str) -> String {
+    use std::sync::LazyLock;
+    static SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/]+@|((?:token|password|passwd|api[_-]?key|secret|authorization)[=:]\s*(?:bearer\s+)?|bearer\s+)[^\s&]+")
+            .expect("static credential pattern")
+    });
+    SECRETS
+        .replace_all(&clean_text(text), "$1$2[redacted]")
+        .into_owned()
+}
+
+/// Keep only the first diagnostic line. Never include a prompt, patch hunk
+/// or a quoted source line in a failed command's summary.
+pub fn diagnostic(bytes: &[u8]) -> String {
+    let clean = redact(&String::from_utf8_lossy(bytes));
+    let line = clean.lines().next().unwrap_or_default().trim();
+    if line.is_empty()
+        || line.starts_with(['+', '-', '@', '>'])
+        || line.contains("diff --git")
+        || line.to_ascii_lowercase().contains("prompt")
+    {
+        return String::new();
+    }
+    format!(": {}", line.chars().take(180).collect::<String>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_diagnostic_redacts_credentials_and_skips_patch_text() {
+        let text = diagnostic(b"failed https://test:private@host/repo?token=secret\n+staged data");
+        assert!(
+            !text.contains("private") && !text.contains("secret") && !text.contains("staged data")
+        );
+        assert!(diagnostic(b"diff --git a/foo b/foo").is_empty());
+    }
 
     #[test]
     fn test_plain_text_untouched() {

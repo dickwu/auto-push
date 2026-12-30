@@ -3,22 +3,27 @@ use crate::git;
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
-pub fn check() -> Result<PreflightResult> {
+pub fn check(read_only: bool) -> Result<PreflightResult> {
     git::ensure_git_repo()?;
 
-    if git::is_detached_head()? {
+    if !read_only && git::is_detached_head()? {
         bail!("detached HEAD -- checkout a branch first");
     }
 
-    if !git::has_remote()? {
+    if !read_only && !git::has_remote()? {
         bail!(
             "no git remote configured.\n\
              Add one with: git remote add origin <url>"
         );
     }
 
-    let branch = git::current_branch()?;
-    let remote = git::default_remote()?;
+    let branch =
+        git::run_git(&["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
+    let remote = if read_only && !git::has_remote()? {
+        "(no remote)".to_string()
+    } else {
+        git::default_remote()?
+    };
     let upstream = git::upstream(&branch)?;
     let has_upstream = upstream.is_some();
     let is_shallow = git::is_shallow()?;
@@ -30,7 +35,7 @@ pub fn check() -> Result<PreflightResult> {
         );
     }
 
-    if has_lfs {
+    if has_lfs && !read_only {
         let (_, _, success) = git::run_git_check(&["lfs", "version"])?;
         if !success {
             eprintln!("[preflight] Warning: LFS files detected but git-lfs not installed");
@@ -39,7 +44,7 @@ pub fn check() -> Result<PreflightResult> {
 
     // Check for leftover unmerged paths
     let conflicts = git::conflict_files()?;
-    if !conflicts.is_empty() {
+    if !read_only && !conflicts.is_empty() {
         bail!(
             "unresolved conflicts from a previous merge.\n\
              Resolve them before running auto-push:\n{}",
@@ -51,8 +56,12 @@ pub fn check() -> Result<PreflightResult> {
         );
     }
 
+    if !read_only && !git::in_progress()?.is_empty() {
+        bail!("merge, rebase or other Git operation already in progress");
+    }
+
     let has_submodules = git::has_gitmodules()?;
-    let submodule_paths = if has_submodules {
+    let submodule_paths = if has_submodules && !read_only {
         git::submodule_paths()?
     } else {
         vec![]
@@ -99,7 +108,7 @@ pub fn check() -> Result<PreflightResult> {
         Some(up) => format!("{}/{}", up.remote, up.branch),
         None => remote.clone(),
     };
-    println!("[preflight] {branch} -> {target}{info}");
+    eprintln!("[preflight] {branch} -> {target}{info}");
 
     Ok(PreflightResult {
         repo_root,

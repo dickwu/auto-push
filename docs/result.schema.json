@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "auto-push run result, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "status", "repository", "local_branch", "target_remote",
+    "target_branch", "commit_sha", "commit_message", "commit_created",
+    "push_status", "remote_contains", "verification", "fallback_used",
+    "fallback_reason", "steps", "failed_step", "error_code", "retained_stash_oid",
+    "expected_base", "based_on_expected_base", "incoming_commits"
+  ],
+  "$defs": {
+    "oid": { "type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" },
+    "nullableOid": { "anyOf": [{ "$ref": "#/$defs/oid" }, { "type": "null" }] },
+    "optionalText": { "type": ["string", "null"] },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "status", "duration_ms"],
+      "properties": {
+        "name": { "type": "string" },
+        "status": { "enum": ["success", "failed", "skipped", "fallback", "recovered", "preview"] },
+        "duration_ms": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": { "const": 1 },
+    "status": { "enum": ["success", "no_changes", "failed"] },
+    "repository": { "$ref": "#/$defs/optionalText" },
+    "local_branch": { "$ref": "#/$defs/optionalText" },
+    "target_remote": { "$ref": "#/$defs/optionalText" },
+    "target_branch": { "$ref": "#/$defs/optionalText" },
+    "commit_sha": { "$ref": "#/$defs/nullableOid" },
+    "commit_message": { "$ref": "#/$defs/optionalText" },
+    "commit_created": { "type": "boolean" },
+    "push_status": { "enum": ["not_attempted", "local_only", "pushed", "failed"] },
+    "remote_contains": { "type": ["boolean", "null"] },
+    "verification": { "enum": ["exact", "advanced", "missing", null] },
+    "fallback_used": { "type": "boolean" },
+    "fallback_reason": { "$ref": "#/$defs/optionalText" },
+    "steps": { "type": "array", "items": { "$ref": "#/$defs/step" } },
+    "failed_step": { "$ref": "#/$defs/optionalText" },
+    "error_code": { "$ref": "#/$defs/optionalText" },
+    "retained_stash_oid": { "$ref": "#/$defs/nullableOid" },
+    "expected_base": { "$ref": "#/$defs/nullableOid" },
+    "based_on_expected_base": { "type": ["boolean", "null"] },
+    "incoming_commits": { "type": "array", "items": { "$ref": "#/$defs/oid" } }
+  },
+  "if": { "properties": { "status": { "const": "failed" } } },
+  "then": {
+    "properties": {
+      "error_code": { "type": "string" },
+      "failed_step": { "type": "string" }
+    }
+  },
+  "else": {
+    "properties": {
+      "error_code": { "type": "null" },
+      "failed_step": { "type": "null" }
+    }
+  }
+}

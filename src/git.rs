@@ -3,13 +3,18 @@ use std::process::Command;
 
 pub fn run_git(args: &[&str]) -> Result<String> {
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .output()
-        .with_context(|| format!("failed to run: git {}", args.join(" ")))?;
+        .context("failed to start git")?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+        bail!(
+            "git {} failed ({}){}",
+            args.first().unwrap_or(&""),
+            output.status,
+            crate::sanitize::diagnostic(&output.stderr)
+        );
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -29,10 +34,12 @@ pub fn default_remote() -> Result<String> {
              Add one with: git remote add origin <url>"
         );
     }
-    let preferred = remotes.lines().find(|r| *r == "origin");
-    Ok(preferred
-        .unwrap_or_else(|| remotes.lines().next().unwrap())
-        .to_string())
+    Ok(remotes
+        .lines()
+        .find(|r| *r == "origin")
+        .or_else(|| remotes.lines().next())
+        .context("no remote")?
+        .to_owned())
 }
 
 pub fn remote_url(name: &str) -> String {
@@ -55,9 +62,10 @@ pub fn conflict_files() -> Result<Vec<String>> {
 /// Run a git command, returning Ok(output) even on non-zero exit.
 pub fn run_git_check(args: &[&str]) -> Result<(String, String, bool)> {
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .output()
-        .with_context(|| format!("failed to run: git {}", args.join(" ")))?;
+        .context("failed to start git")?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Ok((stdout, stderr, output.status.success()))
@@ -163,6 +171,42 @@ pub fn submodule_paths() -> Result<Vec<String>> {
         })
         .collect();
     Ok(paths)
+}
+
+pub fn git_dir() -> Result<std::path::PathBuf> {
+    Ok(run_git(&["rev-parse", "--absolute-git-dir"])?.into())
+}
+
+pub fn common_dir() -> Result<std::path::PathBuf> {
+    Ok(run_git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?.into())
+}
+
+pub fn head() -> Result<String> {
+    run_git(&["rev-parse", "--verify", "HEAD"])
+}
+
+pub fn ensure_merged() -> Result<()> {
+    if !run_git(&["ls-files", "--unmerged"])?.is_empty() {
+        bail!("unmerged index entries remain; resolve conflicts before continuing");
+    }
+    Ok(())
+}
+
+pub fn in_progress() -> Result<Vec<&'static str>> {
+    let dir = git_dir()?;
+    let mut operations = Vec::new();
+    for (marker, operation) in [
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ] {
+        if dir.join(marker).try_exists()? {
+            operations.push(operation);
+        }
+    }
+    Ok(operations)
 }
 
 #[cfg(test)]

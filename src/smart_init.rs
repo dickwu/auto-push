@@ -259,42 +259,16 @@ pub fn call_ai_for_init(
 
     let (program, args) = build_provider_args(provider, prompt, system_prompt);
 
-    let mut child = Command::new(&program)
-        .args(&args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to execute AI provider: {program}"))?;
-
-    let timeout = Duration::from_secs(effective_timeout);
-    let start = std::time::Instant::now();
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    bail!("AI provider ({program}) timed out after {effective_timeout}s");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => {
-                bail!("error waiting for AI provider ({program}): {e}");
-            }
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("failed to read output from AI provider: {program}"))?;
-
+    let output = crate::process::run(
+        Command::new(&program).args(&args),
+        Some(Duration::from_secs(effective_timeout)),
+        false,
+    )
+    .with_context(|| format!("failed to execute AI provider: {program}"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "AI provider ({program}) exited with status {}: {}",
-            output.status,
-            stderr.trim()
+            "AI provider ({program}) exited with status {}",
+            output.status
         );
     }
 
@@ -500,7 +474,22 @@ pub fn convert_to_pipeline_commands(
                 (step.run.clone(), step.command.clone(), step.args.clone())
             };
 
+            // Core safety operations are owned by the engine. The AI can
+            // propose checks, but cannot choose a stash to pop or push target.
+            let builtin = match step.kind {
+                StepKind::Stash => Some(crate::config::Builtin::Stash),
+                StepKind::Unstash => Some(crate::config::Builtin::Restore),
+                StepKind::Push => Some(crate::config::Builtin::Push),
+                _ => None,
+            };
+            let (run, command, args) = if builtin.is_some() {
+                (None, None, None)
+            } else {
+                (run, command, args)
+            };
             PipelineCommand {
+                builtin,
+                on_error_action: None,
                 name: step.name.clone(),
                 run,
                 command,
@@ -596,10 +585,10 @@ pub fn core_step_defaults() -> Vec<AiStep> {
         AiStep {
             name: "pull".to_string(),
             kind: StepKind::Pull,
-            run: Some("git pull --rebase".to_string()),
+            run: Some("git pull --ff-only".to_string()),
             command: None,
             args: None,
-            description: Some("Pull latest changes with rebase".to_string()),
+            description: Some("Fast-forward to the upstream branch".to_string()),
             confidence: None,
             category: None,
             alternatives: None,

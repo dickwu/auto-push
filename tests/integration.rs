@@ -1,178 +1,5 @@
-use std::path::Path;
-use std::process::Command;
-
-fn git_in(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run git {}: {e}", args.join(" ")));
-    String::from_utf8_lossy(&output.stdout).to_string()
-}
-
-fn init_repo(dir: &Path) {
-    git_in(dir, &["init"]);
-    git_in(dir, &["config", "user.email", "test@test.com"]);
-    git_in(dir, &["config", "user.name", "Test"]);
-}
-
-fn auto_push_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_auto-push"))
-}
-
-// ---------------------------------------------------------------------------
-// Default pipeline end-to-end harness
-// ---------------------------------------------------------------------------
-
-/// A workspace with a bare remote, a clone on branch `main` with upstream
-/// set, and an isolated HOME so a real `~/.auto-push.json` can't leak in.
-struct PipelineWorkspace {
-    root: tempfile::TempDir,
-}
-
-impl PipelineWorkspace {
-    fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let remote = root.path().join("remote.git");
-        let repo = root.path().join("repo");
-        let home = root.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-
-        // Pin the remote's HEAD to `main`: `last_remote_message` reads HEAD,
-        // and a runner whose init.defaultBranch is `master` would otherwise
-        // read an unborn branch while every push lands on `main`.
-        git_in(
-            root.path(),
-            &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
-        );
-        std::fs::create_dir_all(&repo).unwrap();
-        git_in(&repo, &["init", "-b", "main"]);
-        git_in(&repo, &["config", "user.email", "test@test.com"]);
-        git_in(&repo, &["config", "user.name", "Test"]);
-        git_in(
-            &repo,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        std::fs::write(repo.join("base.txt"), "base").unwrap();
-        git_in(&repo, &["add", "-A"]);
-        git_in(&repo, &["commit", "-m", "init"]);
-        git_in(&repo, &["push", "-u", "origin", "main"]);
-
-        Self { root }
-    }
-
-    fn repo(&self) -> std::path::PathBuf {
-        self.root.path().join("repo")
-    }
-
-    fn home(&self) -> std::path::PathBuf {
-        self.root.path().join("home")
-    }
-
-    /// Write a config mirroring the auto-init default pipeline, with the
-    /// generate step's `run` replaced (the AI call is the only
-    /// non-deterministic step).
-    fn write_default_pipeline_config(&self, generate_run: &str) {
-        let config = serde_json::json!({
-            "pipeline": [
-                {"name": "stash",   "run": "git stash push -m 'auto-push auto-stash' || true"},
-                {"name": "pull",    "run": "git pull"},
-                {"name": "unstash", "run": "git stash pop || true"},
-                {"name": "stage",   "run": "git add -A"},
-                {"name": "generate","run": generate_run, "capture": "commit_message"},
-                {"name": "commit",  "run": "git commit -m '{{ commit_message }}'",
-                 "capture_after": [
-                    {"name": "commit_hash", "run": "git rev-parse --short HEAD"},
-                    {"name": "commit_summary", "run": "git log -1 --format=%s"}
-                 ]},
-                {"name": "push",    "run": "git push {{ upstream_remote }} {{ push_refspec }}",
-                 "on_error": "sleep 2 && git pull {{ upstream_remote }} {{ upstream_branch }} && git push {{ upstream_remote }} {{ push_refspec }}"}
-            ]
-        });
-        self.write_config(&config);
-    }
-
-    /// Write a pipeline that pushes the way a hand-edited repo config does:
-    /// a bare `git push`, retried as `git push origin {{ branch }}`.
-    fn write_bare_push_pipeline_config(&self) {
-        let config = serde_json::json!({
-            "pipeline": [
-                {"name": "stage",    "run": "git add -A"},
-                {"name": "generate", "run": "echo unused", "capture": "commit_message"},
-                {"name": "commit",   "run": "git commit -m '{{ commit_message }}'"},
-                {"name": "push",     "run": "git push",
-                 "on_error": "sleep 2 && git push origin {{ branch }}"}
-            ]
-        });
-        self.write_config(&config);
-    }
-
-    fn write_config(&self, config: &serde_json::Value) {
-        std::fs::write(
-            self.repo().join(".auto-push.json"),
-            serde_json::to_string_pretty(config).unwrap(),
-        )
-        .unwrap();
-    }
-
-    /// Check out a release-style branch that tracks `origin/main` under a
-    /// different name — the shape of a release worktree.
-    fn checkout_release_branch(&self, name: &str) {
-        git_in(&self.repo(), &["checkout", "-b", name, "origin/main"]);
-        git_in(
-            &self.repo(),
-            &["branch", "--set-upstream-to=origin/main", name],
-        );
-    }
-
-    fn remote_branches(&self) -> Vec<String> {
-        let out = Command::new("git")
-            .args(["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
-            .env("GIT_DIR", self.root.path().join("remote.git"))
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect()
-    }
-
-    fn run_auto_push(&self, args: &[&str]) -> std::process::Output {
-        auto_push_bin()
-            .args(args)
-            .current_dir(self.repo())
-            .env("HOME", self.home())
-            .output()
-            .unwrap()
-    }
-
-    fn last_remote_message(&self) -> String {
-        let out = Command::new("git")
-            .args(["log", "-1", "--format=%B"])
-            .env("GIT_DIR", self.root.path().join("remote.git"))
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).to_string()
-    }
-
-    fn remote_commit_count(&self) -> usize {
-        let out = Command::new("git")
-            .args(["rev-list", "--count", "main"])
-            .env("GIT_DIR", self.root.path().join("remote.git"))
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
-    }
-}
-
-fn combined_output(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
+mod common;
+use common::*;
 
 #[test]
 fn test_default_pipeline_hostile_message_end_to_end() {
@@ -300,7 +127,7 @@ fn test_pipeline_no_shell_injection_through_binary() {
 #[test]
 fn test_default_pipeline_auto_init_runs_end_to_end() {
     // With no config and no AI CLI on PATH, auto-init must write the real
-    // default pipeline (placeholder generate) and run it to completion.
+    // default pipeline and run it with an explicit offline message.
     let ws = PipelineWorkspace::new();
     std::fs::write(ws.repo().join("change.txt"), "change").unwrap();
 
@@ -309,6 +136,7 @@ fn test_default_pipeline_auto_init_runs_end_to_end() {
         .env("HOME", ws.home())
         // git + sh + coreutils, but no claude/codex/ollama
         .env("PATH", "/usr/bin:/bin")
+        .args(["-m", "offline init"])
         .output()
         .unwrap();
 
@@ -399,7 +227,7 @@ fn test_same_name_branch_still_pushes_to_itself() {
 
 #[test]
 fn test_preflight_detects_not_a_repo() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir();
     let output = auto_push_bin().current_dir(dir.path()).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -413,7 +241,7 @@ fn test_preflight_detects_not_a_repo() {
 
 #[test]
 fn test_preflight_detects_no_remote() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir();
     init_repo(dir.path());
     std::fs::write(dir.path().join("file.txt"), "hello").unwrap();
     git_in(dir.path(), &["add", "."]);
@@ -437,6 +265,27 @@ fn test_preflight_detects_no_remote() {
 fn test_help_shows_new_flags() {
     let output = auto_push_bin().arg("--help").output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in [
+        "--var",
+        "--fallback-message",
+        "--message-template",
+        "--generate-timeout-secs",
+        "--result-file",
+        "--completion-hook",
+        "--verify-pushed",
+        "--resume",
+        "--push-policy",
+        "--expected-base",
+        "--path",
+        "--exclude",
+        "--allow-no-changes",
+        "--require-changes",
+        "--doctor",
+        "--config",
+        "--require-config",
+    ] {
+        assert!(stdout.contains(flag), "missing {flag} in help");
+    }
     assert!(stdout.contains("--rebase"), "Missing --rebase flag in help");
     assert!(
         stdout.contains("--no-pull"),
@@ -492,7 +341,7 @@ fn test_smart_init_json_contract() {
 #[test]
 fn test_smart_init_requires_remote() {
     // --smart-init still needs a git remote (preflight checks run first)
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempdir();
     init_repo(dir.path());
     std::fs::write(dir.path().join("file.txt"), "hello").unwrap();
     git_in(dir.path(), &["add", "."]);

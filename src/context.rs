@@ -21,7 +21,7 @@ pub struct PreflightResult {
     pub has_upstream: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct CliFlags {
     #[allow(dead_code)]
     pub stage_all: bool,
@@ -64,7 +64,7 @@ pub fn apply_deprecation_flags(cli: &mut CliFlags) {
     }
     if cli.rebase {
         eprintln!(
-            "Warning: --rebase is deprecated. Use 'git pull --rebase' in your pipeline instead."
+            "Warning: --rebase is deprecated. Use --push-policy rebase for a development push race."
         );
     }
 }

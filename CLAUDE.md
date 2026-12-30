@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **auto-push** is a Rust CLI tool that automates the git workflow: pull, stage, generate commit messages (via configurable AI provider), commit, and push — all in one command.
 
-Requires: `git` and an AI CLI (`claude`, `codex`, `ollama`, or any custom CLI).
+Requires Git. An AI CLI is optional for manual and deterministic messages. The runtime targets macOS and Linux.
 
 ## Build & Development
 
@@ -23,19 +23,21 @@ cargo fmt -- --check         # Check formatting without modifying
 
 ## Architecture
 
-Rust binary crate (edition 2024). Since v0.7.0 there is no hardcoded git workflow: the binary resolves a JSON **pipeline** (ordered list of shell/argv steps) from layered config and executes it. Default pipeline: `stash → pull → unstash → stage → generate → commit → push` (auto-init inserts a `tests` step when it detects a test command).
+Rust binary crate, edition 2024. The default pipeline is `stash → pull → unstash → stage → generate → commit → push`. First-run detection can insert project checks. The release-hardening features require the unreleased source based on v0.9.1. See the minimum-build table in README.md.
 
-- `src/main.rs` — Entry, `clap` CLI; flow: preflight → load config (auto-init if missing) → build template vars → run pipeline
-- `src/pipeline.rs` — Execution engine: shell (`sh -c`) vs argv steps, output capture modes, confirm prompts, `--skip`/`--dry-run`, interactive TTY passthrough with piped fallback for CI
-- `src/config.rs` — Config types, deep-merge layering (built-in defaults → `~/.auto-push.json` → repo `.auto-push.json` → per-branch overrides via `globset` → CLI flags), heuristic auto-init with `.gitignore` management, provider presets; legacy `pre_push`/`after_push` keys are auto-migrated into `pipeline` with a deprecation warning
-- `src/vars.rs` — Template variable registry + validation; `LazyVarResolver` shells out to git on demand
-- `src/template.rs` — Template engine: `render_shell` (shell-escaped) and `render_raw` (unescaped)
-- `src/generate.rs` — Builds the commit-message system prompt (style suffix injection); the AI call itself is just a pipeline step
-- `src/smart_init.rs` — `--smart-init`: AI generates a repo-tailored pipeline config from a scan fingerprint; a `DANGEROUS_PATTERNS` denylist rejects unsafe AI-proposed commands before they're shown or written; interactive accept/edit/remove walkthrough
-- `src/scan.rs` — Repo fingerprint scanner feeding smart-init (gitignore-aware walk, manifest/CI detection, credential redaction)
-- `src/git.rs` — Git operations via `std::process::Command`
-- `src/preflight.rs` — Pre-run checks (git repo, remote, branch detection)
-- `src/context.rs` — `CliFlags`, `PreflightResult`
+- `src/main.rs` parses clap flags, resolves invocation-relative paths before changing to the repository root, validates config and selection, dispatches diagnostics or resume, and publishes results on failure as well as success. Keep the run lock alive through publication.
+- `src/config.rs` loads defaults, global, shared and local config, then branch overrides. `--config` replaces the two repository layers. Discovery is read-only. Keep initialization separate from validation. Arrays replace earlier arrays. Migrate only exact legacy stash pairs, and keep top-level options usable with saved pipelines.
+- `src/context.rs` holds preflight and compatibility flags. `src/preflight.rs` and `src/git.rs` discover the repository, branch, Git directories and upstream. A differently named local branch still pushes to its upstream branch. Read-only Git probes disable optional index writes.
+- `src/pipeline.rs` orchestrates built-ins, shell and argv steps, confirmations, captures, skip rules, per-step timing, recovery and stash cleanup. `on_error` remains fatal unless the step explicitly accepts recovery. Treat custom scripts as trusted code.
+- `src/process.rs` supervises child process groups, drains stdout and stderr concurrently, enforces deadlines and handles Ctrl-C/SIGTERM. Signal handlers only set an atomic flag. The main thread performs cleanup.
+- `src/generate.rs` builds prompts, validates provider responses and renders deterministic messages. Preserve precedence of `-m`, message template, then generation with optional fallback. Never log rendered AI prompts or failed AI output.
+- `src/vars.rs` validates CLI and config variables and resolves current staged data lazily. `src/template.rs` handles shell quoting and raw argv values. `src/sanitize.rs` cleans captures and redacts diagnostics.
+- `src/worktree.rs` owns nonblocking worktree/common Git locks and stash recovery by OID. Apply with the index, verify the reflog entry, then drop. Never blindly pop the top stash.
+- `src/paths.rs` uses Git pathspecs, NUL-delimited file lists and literal filenames. Scope the staged diff, guard new secrets and conflict markers, and pass messages as argv. Restricted commits use explicit paths and leave unrelated index and worktree state intact.
+- `src/push.rs` handles remote fetch and ancestry checks, build-base gates, porcelain failure classification, bounded retries and the narrow unpublished-commit rebase. Never force-push, bypass Git hooks or rebase an expected-base release.
+- `src/report.rs` owns atomic JSON publication, bounded completion notification and per-worktree recovery records. Keep `docs/result.schema.json` and README.md synchronized with the result contract.
+- `src/doctor.rs` checks executables without launching them. No preview mode may initialize config, fetch, run pipeline commands or acquire a mutating lock.
+- `src/smart_init.rs` validates AI-proposed pipelines and handles the interactive walkthrough. `src/scan.rs` builds the gitignore-aware repository fingerprint and redacts credentials.
 
 ## CI/CD
 
@@ -65,5 +67,5 @@ Everything downstream is automated: binaries, GitHub release, Homebrew tap updat
 - CLI flags `--stage-all`, `--no-pre-push`, `--no-after-push`, `--no-hooks` are parsed but never read (dead since the pipeline rewrite); `--no-submodules` maps to `--skip submodules`, which matches no default step. Don't build on them.
 - The `structured_output` config field is set but never read — dead knob.
 - Deep merge replaces arrays wholesale: a repo config's `pipeline` fully overrides the default pipeline, no concatenation.
-- `tests/integration.rs` spawns the real compiled binary against temp git repos, but `HOME` isn't isolated — a real `~/.auto-push.json` can leak into `cargo test` results.
-- Known gaps and open design questions are tracked in `TODOS.md` — check it before re-litigating.
+- Integration tests use `tests/common/mod.rs` to isolate HOME, clear inherited Git overrides, disable global/system Git config and limit repository discovery. Reuse `isolated`, `auto_push_bin`, `git_in` and `PipelineWorkspace` for every subprocess. A non-repository fixture under `target/` can otherwise discover and mutate the developer checkout.
+- Use temporary local bare remotes, fake provider scripts and real hooks for regression tests. Do not use a live user config, remote, or AI service.

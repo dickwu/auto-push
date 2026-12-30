@@ -38,7 +38,7 @@ pub fn builtin_var_names() -> HashSet<String> {
 }
 
 /// Check whether `name` is a valid variable name: [a-zA-Z_][a-zA-Z0-9_]*
-fn is_valid_var_name(name: &str) -> bool {
+pub fn is_valid_var_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -57,10 +57,10 @@ pub fn extract_var_references(template: &str) -> Vec<String> {
         .into_iter()
         .map(|(_, _, expr)| {
             // Extract root var name before . or :/
-            let root = if let Some(dot) = expr.find('.') {
-                &expr[..dot]
-            } else if let Some(colon) = expr.find(":/") {
+            let root = if let Some(colon) = expr.find(":/") {
                 &expr[..colon]
+            } else if let Some(dot) = expr.find('.') {
+                &expr[..dot]
             } else {
                 expr
             };
@@ -73,7 +73,7 @@ pub fn extract_var_references(template: &str) -> Vec<String> {
 /// Checks:
 /// - Rule 1: No duplicate names across built-ins, user vars, captures
 /// - Rule 2: Every {{ var }} reference is resolvable at that pipeline index
-/// - Rule 3: Exactly one of `run` or `command` must be set per command
+/// - Rule 3: Exactly one of `run`, `command` or `builtin` must be set per command
 /// - Rule 4: `interactive` + `capture`/`capture_after` is rejected
 /// - Rule 5: Var names must match [a-zA-Z_][a-zA-Z0-9_]*
 pub fn validate_var_registry(
@@ -110,9 +110,15 @@ pub fn validate_var_registry(
         // Rule 3: exactly one of run or command
         let has_run = cmd.run.is_some();
         let has_command = cmd.command.is_some();
-        if !has_run && !has_command {
+        if !has_run && !has_command && cmd.builtin.is_none() {
             bail!(
-                "Pipeline command '{}' (index {i}) must have either 'run' or 'command' set.",
+                "Pipeline command '{}' (index {i}) must have either 'run', 'command' or 'builtin' set.",
+                cmd.name
+            );
+        }
+        if cmd.builtin.is_some() && (has_run || has_command) {
+            bail!(
+                "Pipeline command '{}' mixes a builtin with another command",
                 cmd.name
             );
         }
@@ -268,26 +274,6 @@ fn validate_capture_name(
 }
 
 // ---------------------------------------------------------------------------
-// Git-mutating command detection
-// ---------------------------------------------------------------------------
-
-/// Check if a command modifies git state (staging, commits, stash, pull, checkout).
-pub fn is_git_mutating(cmd: &str) -> bool {
-    const PATTERNS: &[&str] = &[
-        "git add",
-        "git commit",
-        "git stash",
-        "git pull",
-        "git checkout",
-        "git reset",
-        "git merge",
-        "git rebase",
-        "git rm",
-    ];
-    PATTERNS.iter().any(|p| cmd.contains(p))
-}
-
-// ---------------------------------------------------------------------------
 // Dynamic built-in variables
 // ---------------------------------------------------------------------------
 
@@ -302,9 +288,12 @@ fn is_dynamic_builtin(name: &str) -> bool {
 /// Names of all dynamic built-in variables.
 const DYNAMIC_BUILTINS: &[&str] = &["diff", "diff_stat", "hunks", "staged_files", "staged_count"];
 
-fn run_git_capture(args: &[&str]) -> Option<String> {
+fn run_git_capture(args: &[&str], paths: &[String]) -> Option<String> {
     Command::new("git")
         .args(args)
+        .arg("--")
+        .args(paths)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -315,7 +304,7 @@ fn truncate(s: &str, max_bytes: usize) -> String {
     if s.len() > max_bytes {
         format!(
             "{}\n\n... (diff truncated, {} bytes total)",
-            &s[..max_bytes],
+            &s[..s.floor_char_boundary(max_bytes)],
             s.len()
         )
     } else {
@@ -329,6 +318,7 @@ pub struct LazyVarResolver {
     cache: HashMap<String, String>,
     max_diff_bytes: usize,
     dirty: bool,
+    pub paths: Vec<String>,
 }
 
 impl LazyVarResolver {
@@ -337,6 +327,7 @@ impl LazyVarResolver {
             cache: HashMap::new(),
             max_diff_bytes,
             dirty: true,
+            paths: vec![],
         }
     }
 
@@ -383,15 +374,16 @@ impl LazyVarResolver {
     }
 
     fn compute_diff(&self) -> Option<String> {
-        run_git_capture(&["diff", "--cached"]).map(|d| truncate(&d, self.max_diff_bytes))
+        run_git_capture(&["diff", "--cached"], &self.paths)
+            .map(|d| truncate(&d, self.max_diff_bytes))
     }
 
     fn compute_diff_stat(&self) -> Option<String> {
-        run_git_capture(&["diff", "--cached", "--stat"])
+        run_git_capture(&["diff", "--cached", "--stat"], &self.paths)
     }
 
     fn compute_staged_files(&self) -> Option<String> {
-        run_git_capture(&["diff", "--cached", "--name-only"])
+        run_git_capture(&["diff", "--cached", "--name-only"], &self.paths)
     }
 
     fn compute_staged_count(&self) -> Option<String> {
@@ -621,28 +613,13 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // is_git_mutating tests
-    // -------------------------------------------------------------------
-
+    // Dynamic variables must always be safe to truncate at byte limits.
     #[test]
-    fn test_is_git_mutating() {
-        assert!(is_git_mutating("git add -A"));
-        assert!(is_git_mutating("git commit -m 'msg'"));
-        assert!(is_git_mutating("git stash pop"));
-        assert!(is_git_mutating("git pull"));
-        assert!(is_git_mutating("git checkout main"));
-        assert!(is_git_mutating("git reset --hard HEAD"));
-        assert!(is_git_mutating("git merge feature"));
-        assert!(is_git_mutating("git rebase main"));
-        assert!(is_git_mutating("git rm file.txt"));
-        assert!(!is_git_mutating("cargo test"));
-        assert!(!is_git_mutating("echo hello"));
-        assert!(!is_git_mutating("git status"));
-        assert!(!is_git_mutating("git diff"));
-        assert!(!is_git_mutating("git log"));
+    fn truncation_does_not_split_a_unicode_character() {
+        let text = truncate("é😊 new", 4);
+        assert!(text.starts_with("é\n\n..."));
     }
 
-    // -------------------------------------------------------------------
     // is_dynamic_builtin tests
     // -------------------------------------------------------------------
 
